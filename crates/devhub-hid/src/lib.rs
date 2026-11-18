@@ -20,6 +20,9 @@ use std::sync::{Arc, Mutex};
 /// ATK 系ドライバ。診断 example (atkread) からも使うので公開。
 #[doc(hidden)]
 pub mod atk;
+/// Logitech HID++ ドライバ。診断 example (logiprobe) からも使うので公開。
+#[doc(hidden)]
+pub mod hidpp;
 #[doc(hidden)]
 pub mod lamzu;
 #[allow(dead_code)]
@@ -42,6 +45,9 @@ pub fn connect() -> HubResult<Arc<dyn HubBackend>> {
         names: Mutex::new(HashMap::new()),
         watcher: Mutex::new(None),
         detected: Arc::new(Mutex::new(HashMap::new())),
+        hidpp_found: Arc::new(Mutex::new(HashMap::new())),
+        hidpp_busy: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        hidpp_tried: Arc::new(Mutex::new(HashMap::new())),
     }))
 }
 
@@ -53,6 +59,7 @@ fn driver_ready(kind: DriverKind) -> bool {
         DriverKind::Walkplay => true,
         DriverKind::Atk => true,
         DriverKind::Lamzu => true,
+        DriverKind::Hidpp => true,
         DriverKind::Unsupported => false,
     }
 }
@@ -72,6 +79,12 @@ pub struct RealHub {
     /// ドライバが EID で確定した結果を保持し、ドライバ再生成
     /// (切断/invalidate) でも registry 既定へ戻らないようにする。
     detected: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// HID++ レシーバー: ベース ID → プローブで確定した配下デバイスの名札。
+    hidpp_found: Arc<Mutex<HashMap<String, Vec<DeviceInfo>>>>,
+    /// HID++ レシーバー: プローブ実行中のベース ID。
+    hidpp_busy: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// HID++ レシーバー: 最後にプローブを試みた時刻 (空振り時の再試行間隔用)。
+    hidpp_tried: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// `watch` で登録された通知窓口 (ドライバへ渡す)。
     watcher: Mutex<Option<Watcher>>,
 }
@@ -89,6 +102,7 @@ impl HubBackend for RealHub {
         let mut names = self.names.lock().unwrap_or_else(|p| p.into_inner());
         let prev_paths = std::mem::take(&mut *paths);
         names.clear();
+        let mut hidpp_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for d in api.device_list() {
             let Some(spec) =
                 registry::match_device(d.vendor_id(), d.product_id(), d.usage_page(), d.usage())
@@ -122,6 +136,20 @@ impl HubBackend for RealHub {
                     .unwrap_or_else(|| spec.name.into()),
             };
             names.insert(id.0.clone(), name.clone());
+            if spec.driver == DriverKind::Hidpp {
+                // HID++ レシーバーは配下デバイスを個別に出す (scan_hidpp_receiver)。
+                hidpp_seen.insert(id.0.clone());
+                self.scan_hidpp_receiver(
+                    &mut out,
+                    &mut paths,
+                    &mut names,
+                    spec,
+                    &id,
+                    d.path(),
+                    &name,
+                );
+                continue;
+            }
             out.push(DeviceInfo {
                 id,
                 kind: spec.kind,
@@ -147,6 +175,15 @@ impl HubBackend for RealHub {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|id, _| paths.get(id).is_some() && prev_paths.get(id) == paths.get(id));
+        // 見えなくなったレシーバーのプローブ結果は捨てる。
+        self.hidpp_found
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|k, _| hidpp_seen.contains(k));
+        self.hidpp_tried
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|k, _| hidpp_seen.contains(k));
         Ok(out)
     }
 
@@ -228,6 +265,138 @@ impl HubBackend for RealHub {
 }
 
 impl RealHub {
+    /// HID++ レシーバー 1 台分の scan 処理。
+    ///
+    /// プローブ済みなら配下デバイス (スロットごと) を `out` に出し、未プローブなら
+    /// レシーバー自体を未対応表示で出しつつ、裏でプローブを 1 回走らせる
+    /// (scan は HID を叩かない原則のため、問い合わせは専用スレッドで行う)。
+    /// プローブが空振り (全スロット無応答 = 機器がスリープ中) の場合は
+    /// 20 秒以上空けて再試行する。
+    fn scan_hidpp_receiver(
+        &self,
+        out: &mut Vec<DeviceInfo>,
+        paths: &mut HashMap<String, CString>,
+        names: &mut HashMap<String, String>,
+        spec: &registry::KnownDevice,
+        base_id: &DeviceId,
+        path: &std::ffi::CStr,
+        hid_name: &str,
+    ) {
+        let found = self
+            .hidpp_found
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&base_id.0)
+            .cloned();
+        if let Some(infos) = &found {
+            if !infos.is_empty() {
+                for info in infos {
+                    paths.insert(info.id.0.clone(), path.to_owned());
+                    names.insert(info.id.0.clone(), info.name.clone());
+                    out.push(info.clone());
+                }
+                return;
+            }
+        }
+        // プレースホルダ: レシーバー自体 (配下が確定するまで未対応表示)。
+        out.push(DeviceInfo {
+            id: base_id.clone(),
+            kind: DeviceKind::Other,
+            name: hid_name.to_string(),
+            vendor: spec.vendor.into(),
+            model: spec.model.into(),
+            vid: spec.vid,
+            pid: spec.pid,
+            transport: spec.transport,
+            firmware: None,
+            dongle_firmware: None,
+            serial: None,
+            driver: spec.driver,
+            battery: None,
+            supported: false,
+            asleep: false,
+            board_id: None,
+        });
+        // プローブを走らせるか判定 (実行中・直近の空振りは避ける)。
+        let now = std::time::Instant::now();
+        {
+            let busy = self.hidpp_busy.lock().unwrap_or_else(|p| p.into_inner());
+            if busy.contains(&base_id.0) {
+                return;
+            }
+        }
+        {
+            let tried = self.hidpp_tried.lock().unwrap_or_else(|p| p.into_inner());
+            if found.is_some() {
+                // 空振り済み。20 秒空ける。
+                if let Some(t) = tried.get(&base_id.0) {
+                    if now.duration_since(*t) < std::time::Duration::from_secs(20) {
+                        return;
+                    }
+                }
+            }
+        }
+        self.hidpp_busy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(base_id.0.clone());
+        self.hidpp_tried
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(base_id.0.clone(), now);
+        let found_map = self.hidpp_found.clone();
+        let busy_set = self.hidpp_busy.clone();
+        let watcher = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let base = base_id.0.clone();
+        let path_owned = path.to_owned();
+        let (vid, pid) = (spec.vid, spec.pid);
+        std::thread::spawn(move || {
+            let mut infos: Vec<DeviceInfo> = Vec::new();
+            if let Ok(api) = hidapi::HidApi::new() {
+                if let Ok(dev) = api.open_path(&path_owned) {
+                    let ch = Arc::new(transport::Channel::open(dev, 21, 21));
+                    for slot in 1..=6u8 {
+                        if let Some(p) = hidpp::probe_slot(&ch, slot) {
+                            infos.push(DeviceInfo {
+                                id: DeviceId(format!("{base}#s{slot}")),
+                                kind: p.kind,
+                                name: p.name.clone(),
+                                vendor: "Logitech".into(),
+                                model: slugify(&p.name),
+                                vid,
+                                pid,
+                                transport: Transport::Wireless24G,
+                                firmware: p.firmware,
+                                dongle_firmware: None,
+                                serial: None,
+                                driver: DriverKind::Hidpp,
+                                battery: p.battery,
+                                supported: true,
+                                asleep: false,
+                                board_id: None,
+                            });
+                        }
+                    }
+                }
+            }
+            found_map
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(base.clone(), infos);
+            busy_set
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&base);
+            if let Some(cb) = watcher {
+                cb(HubEvent::DevicesChanged);
+            }
+        });
+    }
+
     /// ドライバ 1 回分の生成 (info/detected/events 解決 + registry 分岐)。
     /// 登録は呼び出し側がパス世代の再確認後に行う。
     fn make_driver(
@@ -287,6 +456,22 @@ impl RealHub {
             DriverKind::Walkplay => Arc::new(walkplay::open(dev, info)?),
             DriverKind::Atk => Arc::new(atk::open(dev, info, events)?),
             DriverKind::Lamzu => Arc::new(lamzu::open(dev, info, events)?),
+            DriverKind::Hidpp => {
+                let slot = parse_slot(id).ok_or_else(|| HubError::NotFound(id.clone()))?;
+                // プローブ済みの名札 (種別・名前・FW) があればそちらを使う。
+                if let Some(pi) = self
+                    .hidpp_found
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .values()
+                    .flat_map(|v| v.iter())
+                    .find(|i| i.id == *id)
+                    .cloned()
+                {
+                    info = pi;
+                }
+                Arc::new(hidpp::open(dev, info, slot)?)
+            }
             DriverKind::Unsupported => {
                 return Err(HubError::NotImplemented("このデバイスのドライバ"))
             }
@@ -304,6 +489,34 @@ fn parse_id(id: &DeviceId) -> Option<(u16, u16)> {
     let vid = u16::from_str_radix(it.next()?, 16).ok()?;
     let pid = u16::from_str_radix(it.next()?, 16).ok()?;
     Some((vid, pid))
+}
+
+/// `hid:<vid>:<pid>:<serial>#s<slot>` → HID++ のスロット番号。
+fn parse_slot(id: &DeviceId) -> Option<u8> {
+    id.0.rsplit_once("#s").and_then(|(_, s)| s.parse().ok())
+}
+
+/// 表示名 → model 用スラッグ ("ERGO K860" → "ergo-k860")。
+fn slugify(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while s.contains("--") {
+        s = s.replace("--", "-");
+    }
+    let s = s.trim_matches('-');
+    if s.is_empty() {
+        "logi-device".into()
+    } else {
+        s.to_string()
+    }
 }
 
 /// VID/PID → registry エントリ (usage 条件は scan 時点で満たした前提)。
