@@ -139,15 +139,7 @@ impl HubBackend for RealHub {
             if spec.driver == DriverKind::Hidpp {
                 // HID++ レシーバーは配下デバイスを個別に出す (scan_hidpp_receiver)。
                 hidpp_seen.insert(id.0.clone());
-                self.scan_hidpp_receiver(
-                    &mut out,
-                    &mut paths,
-                    &mut names,
-                    spec,
-                    &id,
-                    d.path(),
-                    &name,
-                );
+                self.scan_hidpp_receiver(&mut out, &mut paths, &mut names, spec, &id, d.path());
                 continue;
             }
             out.push(DeviceInfo {
@@ -280,7 +272,6 @@ impl RealHub {
         spec: &registry::KnownDevice,
         base_id: &DeviceId,
         path: &std::ffi::CStr,
-        hid_name: &str,
     ) {
         let found = self
             .hidpp_found
@@ -302,7 +293,7 @@ impl RealHub {
         out.push(DeviceInfo {
             id: base_id.clone(),
             kind: DeviceKind::Other,
-            name: hid_name.to_string(),
+            name: spec.name.into(),
             vendor: spec.vendor.into(),
             model: spec.model.into(),
             vid: spec.vid,

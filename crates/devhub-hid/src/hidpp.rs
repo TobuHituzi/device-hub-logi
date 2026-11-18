@@ -148,7 +148,7 @@ impl Session {
         self.feature_map()?
             .get(&feature)
             .copied()
-            .ok_or_else(|| HubError::Unsupported("HID++ フィーチャー"))
+            .ok_or(HubError::Unsupported("HID++ フィーチャー"))
     }
 
     /// フィーチャー ID 指定の要求。
