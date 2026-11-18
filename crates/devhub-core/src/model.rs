@@ -72,6 +72,8 @@ pub enum DriverKind {
     Atk,
     /// www.lamzu.net / Aurora 系 (64B feature report、if2 FFFF:00)。
     Lamzu,
+    /// Logitech HID++ 2.0 (Unifying / Bolt レシーバー経由、usage FF00:0001)。
+    Hidpp,
     /// 未割り当て (検出だけできる)。
     Unsupported,
 }

@@ -265,6 +265,36 @@ pub const KNOWN: &[KnownDevice] = &[
         driver: DriverKind::Lamzu,
         verified: false,
     },
+    // ---------------------------------------------------------------- レシーバー (Logitech HID++)
+    // レシーバー自体は 1 行で登録し、配下のペアデバイス (最大 6 台) は
+    // devhub-hid の scan が HID++ で問い合わせて個別の DeviceInfo として出す。
+    // kind はプレースホルダ (実機種は問い合わせ結果で決まる)。
+    KnownDevice {
+        vid: 0x046D,
+        pid: 0xC52B, // Unifying レシーバー
+        usage_page: Some(0xFF00),
+        usage: Some(0x0001),
+        kind: DeviceKind::Other,
+        vendor: "Logitech",
+        model: "logi-unifying",
+        name: "Unifying レシーバー",
+        transport: Transport::Wireless24G,
+        driver: DriverKind::Hidpp,
+        verified: false,
+    },
+    KnownDevice {
+        vid: 0x046D,
+        pid: 0xC548, // Bolt レシーバー
+        usage_page: Some(0xFF00),
+        usage: Some(0x0001),
+        kind: DeviceKind::Other,
+        vendor: "Logitech",
+        model: "logi-bolt",
+        name: "Bolt レシーバー",
+        transport: Transport::Wireless24G,
+        driver: DriverKind::Hidpp,
+        verified: false,
+    },
 ];
 
 /// 列挙結果 (VID/PID/usage) に合う既知デバイス。`0xFFFF` のプレースホルダは一致しない。
