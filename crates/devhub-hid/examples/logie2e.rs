@@ -106,6 +106,27 @@ fn main() {
             check!("fn apply restore", apply(orig).is_ok());
             check!("fn read restored", read_fn(&drv) == Some(orig));
         }
+        // ボタン割り当ての往復 (MX Ergo の戻るボタン: Forward に変えて
+        // 読み直し、元に戻して読み直す)。
+        if let Some(v) = st.settings.get("reprog_0053") {
+            let orig = v.as_choice();
+            println!("  reprog_0053 round-trip: start tid={orig:#06x}");
+            let apply_tid = |t: i64| {
+                drv.apply(&Change::Setting {
+                    id: "reprog_0053".into(),
+                    value: SettingValue::Choice(t),
+                })
+            };
+            let read_tid = |drv: &std::sync::Arc<dyn DeviceDriver>| {
+                drv.read()
+                    .ok()
+                    .and_then(|s| s.settings.get("reprog_0053").map(|v| v.as_choice()))
+            };
+            check!("reprog apply Forward", apply_tid(0x0056).is_ok());
+            check!("reprog read Forward", read_tid(&drv) == Some(0x0056));
+            check!("reprog apply restore", apply_tid(orig).is_ok());
+            check!("reprog read restored", read_tid(&drv) == Some(orig));
+        }
         // ポインタ速度は現在値を書き戻す (状態を変えずに書き込み経路だけ確認)。
         if let Some(v) = st.settings.get("pointer_speed") {
             let cur = v.as_num();

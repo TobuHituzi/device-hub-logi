@@ -1,8 +1,9 @@
-//! Logitech HID++ 診断 v10: Phase 3 の採取 — 0x1B04 (REPROG CONTROLS V4) の
-//! コントロール一覧を生フレームでダンプする。
+//! Logitech HID++ 診断 v12: Phase 3 の書き込み実験 — 0x1B04 の fn3 形式を
+//! MX Ergo の「戻る」ボタン (CID 0x0053) で確かめる。
 //!
-//! fn0 (数) と fn1 (idx ごとのコントロール情報) の読み取りだけを行う。
-//! 報告系 (fn2/fn3) は形式が確定するまで触らない (書き込み事故の防止)。
+//! 手順: 現在の報告を読む → 同じ内容を書き戻す (無変化のはず) →
+//! 割り当て先だけ Forward (0x0056) に変える → 元に戻す。
+//! 各段階で fn2 を読み直して表示し、最後は必ず元の状態への復帰を試みる。
 
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,8 @@ fn hex(b: &[u8]) -> String {
 }
 
 const SW: u8 = 0x07;
+const TARGET_CID: u16 = 0x0053; // MX Ergo 戻るボタン
+const TEST_TID: u16 = 0x0056; // Forward に化かす
 
 struct Raw<'a> {
     dev: &'a hidapi::HidDevice,
@@ -65,6 +68,17 @@ impl Raw<'_> {
     }
 }
 
+fn reporting(s: &Raw, fnx: u8, cid: u16) -> Option<Vec<u8>> {
+    s.request(fnx, (2 << 4) | SW, &cid.to_be_bytes()).ok()
+}
+
+fn show(label: &str, r: &Result<Vec<u8>, String>) {
+    match r {
+        Ok(f) => println!("  {label}: {}", hex(f)),
+        Err(e) => println!("  {label}: {e}"),
+    }
+}
+
 fn main() {
     let api = hidapi::HidApi::new().unwrap();
     for d in api.device_list() {
@@ -80,22 +94,41 @@ fn main() {
             let Some(fnx) = s.feature_index(0x1B04) else {
                 continue;
             };
-            println!("slot {slot}: reprog controls (feature idx {fnx})");
-            let count = match s.request(fnx, SW, &[]) {
-                Ok(r) => {
-                    println!("  fn0 count frame: {}", hex(&r));
-                    r.get(4).copied().unwrap_or(0)
-                }
-                Err(e) => {
-                    println!("  fn0: {e}");
-                    continue;
-                }
+            // 対象 CID を持つスロットだけ実験する (MX Ergo)。
+            let Some(orig) = reporting(&s, fnx, TARGET_CID) else {
+                continue;
             };
-            for i in 0..count.min(40) {
-                match s.request(fnx, (1 << 4) | SW, &[i]) {
-                    Ok(r) => println!("  fn1 idx {i:2}: {}", hex(&r)),
-                    Err(e) => println!("  fn1 idx {i:2}: {e}"),
-                }
+            let Some(op) = orig.get(4..) else { continue };
+            if op.len() < 5 || op[0..2] != TARGET_CID.to_be_bytes() {
+                continue;
+            }
+            let orig_flags = op[2];
+            let orig_tid = u16::from_be_bytes([op[3], op[4]]);
+            println!(
+                "slot {slot}: fn3 experiment on CID {TARGET_CID:04x} (flags {orig_flags:#04x}, tid {orig_tid:04x})"
+            );
+            println!("  orig fn2: {}", hex(&orig));
+            let set = |flags: u8, tid: u16| {
+                let mut p = TARGET_CID.to_be_bytes().to_vec();
+                p.push(flags);
+                p.extend_from_slice(&tid.to_be_bytes());
+                s.request(fnx, (3 << 4) | SW, &p)
+            };
+            // 1) 同じ内容を書き戻す。
+            show("set same -> reply", &set(orig_flags, orig_tid));
+            show("fn2 after same", &reporting(&s, fnx, TARGET_CID).ok_or("no reply".into()));
+            // 2) 割り当て先だけ変える。
+            show("set tid=Forward -> reply", &set(orig_flags, TEST_TID));
+            show("fn2 after change", &reporting(&s, fnx, TARGET_CID).ok_or("no reply".into()));
+            // 3) 必ず元に戻す。
+            show("restore -> reply", &set(orig_flags, orig_tid));
+            match reporting(&s, fnx, TARGET_CID) {
+                Some(f) => println!(
+                    "  fn2 after restore: {} (== orig: {})",
+                    hex(&f),
+                    f == orig
+                ),
+                None => println!("  fn2 after restore: no reply (要確認!)"),
             }
         }
     }
