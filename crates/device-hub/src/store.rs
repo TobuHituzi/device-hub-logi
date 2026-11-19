@@ -1049,6 +1049,20 @@ fn worker(
             }
         }
         for job in kept {
+            // 書き込み系ジョブの前にドライバを失っていたら、開き直してから処理する。
+            // 一時的な Disconnected (無線機器のスリープ等) でドライバを捨てた後に
+            // 「デバイスが開かれていません」で全ての書き込みが失敗し続けるのを防ぐ。
+            if driver.is_none()
+                && matches!(
+                    job,
+                    Job::Apply(_) | Job::Profile { .. } | Job::Action { .. }
+                )
+            {
+                if let Ok(d) = backend.driver(&id) {
+                    vidpid = Some((d.info().vid, d.info().pid));
+                    driver = Some(d);
+                }
+            }
             let ok = match job {
                 Job::Open => match backend.driver(&id) {
                     Ok(d) => {
