@@ -269,24 +269,27 @@ pub const KNOWN: &[KnownDevice] = &[
     // レシーバー自体は 1 行で登録し、配下のペアデバイス (最大 6 台) は
     // devhub-hid の scan が HID++ で問い合わせて個別の DeviceInfo として出す。
     // kind はプレースホルダ (実機種は問い合わせ結果で決まる)。
+    // usage は 0x0002 (Col02): Windows では HID++ のコレクションが分かれていて、
+    // Col01 (usage 1) は short レポート (0x10) 専用、long レポート (0x11) は
+    // Col02 (usage 2) でしか送れない (実機確認済み 2026-11-19)。
     KnownDevice {
         vid: 0x046D,
         pid: 0xC52B, // Unifying レシーバー
         usage_page: Some(0xFF00),
-        usage: Some(0x0001),
+        usage: Some(0x0002),
         kind: DeviceKind::Other,
         vendor: "Logitech",
         model: "logi-unifying",
         name: "Unifying レシーバー",
         transport: Transport::Wireless24G,
         driver: DriverKind::Hidpp,
-        verified: false,
+        verified: true,
     },
     KnownDevice {
         vid: 0x046D,
         pid: 0xC548, // Bolt レシーバー
         usage_page: Some(0xFF00),
-        usage: Some(0x0001),
+        usage: Some(0x0002),
         kind: DeviceKind::Other,
         vendor: "Logitech",
         model: "logi-bolt",
