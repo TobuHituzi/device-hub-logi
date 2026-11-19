@@ -1,13 +1,9 @@
-//! Logitech HID++ 診断 v9: Fn+Esc の物理トグルで 0x40A3 応答のどのバイトが
-//! 状態かを特定する。
+//! Logitech HID++ 診断 v10: Phase 3 の採取 — 0x1B04 (REPROG CONTROLS V4) の
+//! コントロール一覧を生フレームでダンプする。
 //!
-//! get 応答 [00 00 01 01] の意味と、set が効かない理由を切り分けるため、
-//! キーボード本体の Fn+Esc で状態を変えてもらい、応答の差分を見る。
-//! 合図は stderr に出す (stdout はファイルへリダイレクトされるため)。
-//! 状態バイトが分かれば、その場で「構造を丸ごと返す set」も試し、最後は
-//! Fn+Esc で元に戻してもらう。
+//! fn0 (数) と fn1 (idx ごとのコントロール情報) の読み取りだけを行う。
+//! 報告系 (fn2/fn3) は形式が確定するまで触らない (書き込み事故の防止)。
 
-use std::io::BufRead;
 use std::time::{Duration, Instant};
 
 fn hex(b: &[u8]) -> String {
@@ -69,17 +65,6 @@ impl Raw<'_> {
     }
 }
 
-fn wait_enter(msg: &str) {
-    eprintln!("\n>>> {msg} <<<");
-    let stdin = std::io::stdin();
-    let mut line = String::new();
-    let _ = stdin.lock().read_line(&mut line);
-}
-
-fn params_of(frame: &[u8]) -> &[u8] {
-    frame.get(4..).unwrap_or(&[])
-}
-
 fn main() {
     let api = hidapi::HidApi::new().unwrap();
     for d in api.device_list() {
@@ -92,53 +77,24 @@ fn main() {
         };
         for slot in 1..=6u8 {
             let s = Raw { dev: &dev, addr: slot };
-            let Some(fnx) = s.feature_index(0x40A3) else {
+            let Some(fnx) = s.feature_index(0x1B04) else {
                 continue;
             };
-            println!("slot {slot}: fn-swap state hunt (feature idx {fnx})");
-            // fn0..fn3 の get を全部見る (状態が別 function にある可能性)。
-            for f in 0..4u8 {
-                match s.request(fnx, (f << 4) | SW, &[]) {
-                    Ok(r) => println!("  get fn{f}: {}", hex(&r)),
-                    Err(e) => println!("  get fn{f}: {e}"),
+            println!("slot {slot}: reprog controls (feature idx {fnx})");
+            let count = match s.request(fnx, SW, &[]) {
+                Ok(r) => {
+                    println!("  fn0 count frame: {}", hex(&r));
+                    r.get(4).copied().unwrap_or(0)
                 }
-            }
-            let Ok(a) = s.request(fnx, SW, &[]) else {
-                continue;
-            };
-            println!("  get A (before toggle): {}", hex(&a));
-            wait_enter("K860 で Fn+Esc を押して Fn ロックを切り替えてから Enter");
-            let Ok(b) = s.request(fnx, SW, &[]) else {
-                continue;
-            };
-            println!("  get B (after toggle):  {}", hex(&b));
-            let (pa, pb) = (params_of(&a), params_of(&b));
-            let diff: Vec<usize> = (0..pa.len().min(pb.len()))
-                .filter(|&i| pa[i] != pb[i])
-                .collect();
-            println!("  diff param bytes: {diff:?}");
-            wait_enter("もう一度 Fn+Esc を押して元の状態に戻してから Enter");
-            let Ok(c) = s.request(fnx, SW, &[]) else {
-                continue;
-            };
-            println!("  get C (restored): {} (== A: {})", hex(&c), c == a);
-            // 状態バイトが 1 つに絞れたら、構造丸ごとの set で再現できるか試す。
-            if diff.len() == 1 {
-                let i = diff[0];
-                let mut p = pa.to_vec();
-                p[i] = pb[i];
-                let _ = s.request(fnx, (1 << 4) | SW, &p);
-                if let Ok(d4) = s.request(fnx, SW, &[]) {
-                    println!(
-                        "  echo-struct set -> get D: {} (== B: {})",
-                        hex(&d4),
-                        d4 == b
-                    );
+                Err(e) => {
+                    println!("  fn0: {e}");
+                    continue;
                 }
-                // 元に戻す (A の構造をそのまま返す)。
-                let _ = s.request(fnx, (1 << 4) | SW, pa);
-                if let Ok(e) = s.request(fnx, SW, &[]) {
-                    println!("  echo-struct restore -> get E: {} (== A: {})", hex(&e), e == a);
+            };
+            for i in 0..count.min(40) {
+                match s.request(fnx, (1 << 4) | SW, &[i]) {
+                    Ok(r) => println!("  fn1 idx {i:2}: {}", hex(&r)),
+                    Err(e) => println!("  fn1 idx {i:2}: {e}"),
                 }
             }
         }

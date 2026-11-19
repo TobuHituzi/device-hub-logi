@@ -11,15 +11,28 @@ use std::time::Duration;
 
 fn main() {
     let hub = devhub_hid::connect().unwrap();
-    // 1 回目の scan はプローブを裏で走らせるだけ。少し待って取り直す。
+    // 1 回目の scan はプローブを裏で走らせるだけ。対応デバイスの数が
+    // 安定するまで (最大 40 秒) 取り直す。寝ている機器は後から起きてくる。
     let _ = hub.scan().unwrap();
     let mut devs = Vec::new();
-    for _ in 0..4 {
+    let mut last_count = 0usize;
+    let mut stable = 0;
+    for _ in 0..10 {
         std::thread::sleep(Duration::from_secs(4));
         devs = hub.scan().unwrap();
-        if devs.iter().any(|d| d.driver == DriverKind::Hidpp && d.supported) {
-            break;
+        let n = devs
+            .iter()
+            .filter(|d| d.driver == DriverKind::Hidpp && d.supported)
+            .count();
+        if n > 0 && n == last_count {
+            stable += 1;
+            if stable >= 2 {
+                break;
+            }
+        } else {
+            stable = 0;
         }
+        last_count = n;
     }
     println!("-- scan result --");
     for d in &devs {
