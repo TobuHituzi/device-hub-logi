@@ -484,6 +484,28 @@ pub fn open(dev: hidapi::HidDevice, info: DeviceInfo, slot: u8) -> HubResult<Hid
     Ok(drv)
 }
 
+/// 選択肢の値 → 実際に書くタスク ID。選択肢の 0 は「既定」を表すが、実機
+/// (MX Ergo, 2026-11-19) では tid=0 の書き込みはエラーにならないのに
+/// 無視され、既存の割り当てが残り続けることを確認した。既定に戻すには
+/// そのコントロール自身の CID を書く (本来の動作になる)。
+fn task_for_choice(cid: u16, choice: i64) -> u16 {
+    if choice == 0 {
+        cid
+    } else {
+        choice as u16
+    }
+}
+
+/// 実タスク ID → 表示する選択肢の値。未割り当て (0) と自分自身への
+/// 割り当てはどちらも「既定」として 0 に寄せる。
+fn choice_for_task(cid: u16, tid: u16) -> i64 {
+    if tid == 0 || tid == cid {
+        0
+    } else {
+        tid as i64
+    }
+}
+
 impl DeviceDriver for HidppDriver {
     fn info(&self) -> DeviceInfo {
         let mut i = self.info.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -559,7 +581,7 @@ impl DeviceDriver for HidppDriver {
             if let Ok((_, tid)) = self.session.control_reporting(c.cid) {
                 settings.insert(
                     format!("reprog_{:04x}", c.cid),
-                    SettingValue::Choice(tid as i64),
+                    SettingValue::Choice(choice_for_task(c.cid, tid)),
                 );
             }
         }
@@ -588,7 +610,7 @@ impl DeviceDriver for HidppDriver {
                         .and_then(|h| u16::from_str_radix(h, 16).ok())
                         .ok_or(HubError::Unsupported("その設定"))?;
                     self.session
-                        .set_control_task(cid, value.as_choice() as u16)
+                        .set_control_task(cid, task_for_choice(cid, value.as_choice()))
                 }
             },
             _ => Err(HubError::Unsupported("その変更")),
@@ -762,6 +784,22 @@ mod tests {
             &last[..9],
             &[0x11, 4, 5, 0x30 | SW_ID, 0x00, 0x53, 0x01, 0x00, 0x56]
         );
+    }
+
+    #[test]
+    fn default_choice_writes_own_cid() {
+        // 「既定」(0) は tid=0 を書いても実機が無視するため、自身の CID に読み替える。
+        assert_eq!(task_for_choice(0x0053, 0), 0x0053);
+        assert_eq!(task_for_choice(0x00D4, 0), 0x00D4);
+        // 具体的な割り当てはそのまま。
+        assert_eq!(task_for_choice(0x0053, 0x0056), 0x0056);
+    }
+
+    #[test]
+    fn own_cid_reads_back_as_default() {
+        assert_eq!(choice_for_task(0x0053, 0x0000), 0);
+        assert_eq!(choice_for_task(0x0053, 0x0053), 0);
+        assert_eq!(choice_for_task(0x0053, 0x0056), 0x0056);
     }
 
     #[test]
