@@ -109,17 +109,6 @@ pub fn tabs_for(caps: &Capabilities) -> Vec<Tab> {
         if !m.buttons.is_empty() {
             v.push(Tab::Buttons);
         }
-        if caps
-            .settings
-            .iter()
-            .any(|s| tab_of_section(&s.section, false) == Tab::Performance)
-            || caps
-                .actions
-                .iter()
-                .any(|a| tab_of_section(&a.section, false) == Tab::Performance)
-        {
-            v.push(Tab::Performance);
-        }
     }
     if let Some(k) = &caps.keyboard {
         v.push(Tab::Keymap);
@@ -129,6 +118,19 @@ pub fn tabs_for(caps: &Capabilities) -> Vec<Tab> {
         if !k.advanced.is_empty() {
             v.push(Tab::Advanced);
         }
+    }
+    // 性能タブは MouseCaps の有無ではなく、性能セクションの汎用設定が
+    // あるかどうかで出す (汎用設定だけの機種でも設定画面が要る)。
+    if caps
+        .settings
+        .iter()
+        .any(|s| tab_of_section(&s.section, kb) == Tab::Performance)
+        || caps
+            .actions
+            .iter()
+            .any(|a| tab_of_section(&a.section, kb) == Tab::Performance)
+    {
+        v.push(Tab::Performance);
     }
     if !caps.lighting.is_empty()
         || caps
