@@ -89,6 +89,8 @@ impl Shell {
                         cx.notify();
                     }),
                 )
+                // ポップアップ表示中は背後のページをスクロールさせない。
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .id("popup")
@@ -107,6 +109,9 @@ impl Shell {
                             inset: false,
                         }])
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // リスト自体のスクロールは効かせつつ、ホイールを
+                        // 背後のページへ伝播させない (スクロール連鎖の防止)。
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .child(glass::surface(glass::Kind::Sheet, 14.))
                         .child(
                             div()
@@ -235,6 +240,8 @@ impl Shell {
                         }
                     }),
                 )
+                // モーダル表示中も背後のページをスクロールさせない。
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .id("modal")
@@ -252,6 +259,7 @@ impl Shell {
                             inset: false,
                         }])
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .child(glass::surface(glass::Kind::Sheet, 24.))
                         .child(
                             div()
