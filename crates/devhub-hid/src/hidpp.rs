@@ -165,6 +165,24 @@ impl Session {
         self.request(idx, function, params)
     }
 
+    /// フィーチャー ID 指定の要求 (書き込み系用)。無応答 (Disconnected) の
+    /// ときだけ最大 3 回まで送り直す。レシーバーの混雑や通知の割り込みで
+    /// 応答を 1 回取りこぼしても書き込みが即失敗しないようにするため。
+    /// プロトコルエラー等の恒常的な失敗はそのまま返す。
+    pub fn call_retry(&self, feature: u16, function: u8, params: &[u8]) -> HubResult<Vec<u8>> {
+        let idx = self.idx(feature)?;
+        let mut attempt = 0;
+        loop {
+            match self.request(idx, function, params) {
+                Err(HubError::Disconnected) if attempt < 2 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                other => return other,
+            }
+        }
+    }
+
     // ---------------------------------------------------------- 個別フィーチャー
 
     /// DEVICE_NAME: (表示名, 種別)。名前は 16B ずつ分割して届く。
@@ -266,10 +284,10 @@ impl Session {
     /// 現在の構造を読んで param[1] だけ差し替えて書き戻す。
     pub fn set_fn_swap(&self, on: bool) -> HubResult<()> {
         let f = self.fn_feature().ok_or(HubError::Unsupported("Fn 切替"))?;
-        let mut params = self.call(f, 0, &[])?;
+        let mut params = self.call_retry(f, 0, &[])?;
         params.resize(4, 0);
         params[1] = on as u8;
-        self.call(f, 1, &params)?;
+        self.call_retry(f, 1, &params)?;
         Ok(())
     }
 
@@ -284,7 +302,7 @@ impl Session {
 
     pub fn set_pointer_speed(&self, mult: f32) -> HubResult<()> {
         let raw = (mult.clamp(0.05, 10.0) * 256.0).round() as u16;
-        self.call(F_POINTER_SPEED, 1, &raw.to_be_bytes())?;
+        self.call_retry(F_POINTER_SPEED, 1, &raw.to_be_bytes())?;
         Ok(())
     }
 
@@ -330,14 +348,19 @@ impl Session {
         let mut p = cid.to_be_bytes().to_vec();
         p.push(flags);
         p.extend_from_slice(&tid.to_be_bytes());
-        self.call(F_REPROG_CONTROLS_V4, 3, &p)?;
+        self.call_retry(F_REPROG_CONTROLS_V4, 3, &p)?;
         Ok(())
     }
 
     /// 割り当て先だけを変える (フラグは現在の値を保つ読み替え書き)。
+    /// フラグ読み (fn2) も書き込み (fn3) も call_retry で行い、
+    /// 一時的な無応答では失敗しないようにする。
     pub fn set_control_task(&self, cid: u16, tid: u16) -> HubResult<()> {
-        let (flags, _) = self.control_reporting(cid)?;
-        self.set_control_reporting(cid, flags, tid)
+        let r = self.call_retry(F_REPROG_CONTROLS_V4, 2, &cid.to_be_bytes())?;
+        if r.len() < 5 {
+            return Err(HubError::Protocol("割り当て報告の応答が短い".into()));
+        }
+        self.set_control_reporting(cid, r[2], tid)
     }
 }
 
@@ -712,6 +735,29 @@ mod tests {
         let sent = ch.mock_sent();
         let last = sent.last().unwrap();
         // [0x11][slot][feature=5][func=0x37][CID][フラグ][新しい割り当て先]
+        assert_eq!(
+            &last[..9],
+            &[0x11, 4, 5, 0x30 | SW_ID, 0x00, 0x53, 0x01, 0x00, 0x56]
+        );
+    }
+
+    #[test]
+    fn set_control_task_retries_after_missed_reply() {
+        let (s, ch) = mock_session_reprog(4);
+        let base = ch.mock_sent().len();
+        // fn2 の 1 回目: 通知フレームが上限 (16 枚) まで混ざって応答を取りこぼし、
+        // request は Disconnected になる。call_retry が送り直す前提。
+        for _ in 0..16 {
+            ch.mock_reply(&frame(4, 5, 0x00, &[0x00, 0x53, 0x01, 0x00, 0x53]));
+        }
+        // fn2 の 2 回目で正規の応答、続いて fn3 の応答。
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x01, 0x00, 0x53]));
+        ch.mock_reply(&frame(4, 5, 0x30 | SW_ID, &[]));
+        s.set_control_task(0x0053, 0x0056).unwrap();
+        // 送信は fn2 ×2 + fn3 ×1 で、最後は fn3 の書き込み。
+        let sent = ch.mock_sent();
+        assert_eq!(sent.len() - base, 3);
+        let last = sent.last().unwrap();
         assert_eq!(
             &last[..9],
             &[0x11, 4, 5, 0x30 | SW_ID, 0x00, 0x53, 0x01, 0x00, 0x56]
