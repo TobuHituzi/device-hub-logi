@@ -286,6 +286,24 @@ impl RealHub {
                     names.insert(info.id.0.clone(), info.name.clone());
                     out.push(info.clone());
                 }
+                // 一部だけ見つかっている場合に備え、前回のプローブから 60 秒以上
+                // 空いていたら裏で再プローブして結果をマージする
+                // (寝ていた機器が後から起きてくるため)。
+                let stale = self
+                    .hidpp_tried
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&base_id.0)
+                    .map(|t| t.elapsed() > std::time::Duration::from_secs(60))
+                    .unwrap_or(true);
+                let busy = self
+                    .hidpp_busy
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&base_id.0);
+                if stale && !busy {
+                    self.spawn_hidpp_probe(spec, base_id, path);
+                }
                 return;
             }
         }
@@ -327,6 +345,18 @@ impl RealHub {
                 }
             }
         }
+        self.spawn_hidpp_probe(spec, base_id, path);
+    }
+
+    /// HID++ プローブを裏で 1 回走らせる。結果は既存のキャッシュにスロット単位で
+    /// マージする (今回見つからなかったスロットは消さない: 寝ているだけかも
+    /// しれないし、ドライバ側が asleep として出す)。
+    fn spawn_hidpp_probe(
+        &self,
+        spec: &registry::KnownDevice,
+        base_id: &DeviceId,
+        path: &std::ffi::CStr,
+    ) {
         self.hidpp_busy
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -334,7 +364,7 @@ impl RealHub {
         self.hidpp_tried
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(base_id.0.clone(), now);
+            .insert(base_id.0.clone(), std::time::Instant::now());
         let found_map = self.hidpp_found.clone();
         let busy_set = self.hidpp_busy.clone();
         let watcher = self
@@ -349,7 +379,7 @@ impl RealHub {
             let mut infos: Vec<DeviceInfo> = Vec::new();
             if let Ok(api) = hidapi::HidApi::new() {
                 if let Ok(dev) = api.open_path(&path_owned) {
-                    let ch = Arc::new(transport::Channel::open(dev, 21, 21));
+                    let ch = Arc::new(transport::Channel::open(dev, 20, 20));
                     for slot in 1..=6u8 {
                         if let Some(p) = hidpp::probe_slot(&ch, slot) {
                             infos.push(DeviceInfo {
@@ -374,10 +404,17 @@ impl RealHub {
                     }
                 }
             }
-            found_map
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(base.clone(), infos);
+            {
+                let mut fm = found_map.lock().unwrap_or_else(|p| p.into_inner());
+                let entry = fm.entry(base.clone()).or_default();
+                for info in infos {
+                    if let Some(old) = entry.iter_mut().find(|i| i.id == info.id) {
+                        *old = info;
+                    } else {
+                        entry.push(info);
+                    }
+                }
+            }
             busy_set
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

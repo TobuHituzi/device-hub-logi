@@ -14,6 +14,10 @@
 //! - 対応機能は機種名ではなくフィーチャー ID の有無で判定する (ROOT `0x0000` →
 //!   FEATURE_SET `0x0001` で一覧を引く)。デバイスが応答しない = スリープ中として扱う。
 //!
+//! Windows ではレシーバーの HID++ コレクションが分かれている (実機確認 2026-11-19):
+//! Col01 (usage 0x0001) は short レポート `0x10` 専用で long の送信は OS が拒否し、
+//! long レポート `0x11` は Col02 (usage 0x0002) で送る。registry の usage は 0x0002。
+//!
 //! 対応する設定 (汎用 `SettingSpec` で宣言し、UI は自動で出る):
 //! - Fn 切替: `0x40A3` (K375S FN INVERSION) / `0x40A0` (FN INVERSION)
 //! - ポインタ速度: `0x2205` (POINTER_SPEED、倍率は 256 倍の固定小数点)
@@ -71,6 +75,9 @@ impl Session {
         let mut body = vec![self.slot, feature_idx, func_byte];
         body.extend_from_slice(params);
         body.resize(19, 0);
+        // 送信は通常の write (WriteFile)。long レポートは usage 0x0002 の
+        // コレクション (Col02) でしか送れないため、registry はそちらに合わせる。
+        // Col01 (usage 0x0001) は short レポート専用で、long は OS に拒否される。
         self.ch.send_report(0x11, &body)?;
         for _ in 0..MAX_FRAMES {
             let frame = match self.ch.recv(RECV_TIMEOUT_MS) {
@@ -184,19 +191,44 @@ impl Session {
         Ok((name, kind))
     }
 
-    /// DEVICE_FW_VERSION (entity 0 = 本体 FW)。"10.0.1234" 形式。
+    /// DEVICE_FW_VERSION: fn0 = エンティティ数、fn1(entity) が
+    /// [kind][名前 3B (例 "MPK")][major][minor][build(2B)] を返す
+    /// (実機確認 2026-11-19)。kind 0 (メイン) を優先し、表示は "MPK 16.0.16" 形式。
     pub fn firmware(&self) -> HubResult<String> {
-        let r = self.call(F_DEVICE_FW_VERSION, 0, &[0])?;
-        if r.len() < 6 || r[1] != 0 {
-            return Err(HubError::Protocol("FW 情報が取れない".into()));
+        let count = self
+            .call(F_DEVICE_FW_VERSION, 0, &[])?
+            .first()
+            .copied()
+            .unwrap_or(0);
+        let mut fallback: Option<String> = None;
+        for entity in 0..count.min(8) {
+            let Ok(r) = self.call(F_DEVICE_FW_VERSION, 1, &[entity]) else {
+                continue;
+            };
+            if r.len() < 8 {
+                continue;
+            }
+            let name = String::from_utf8_lossy(&r[1..4]).trim().to_string();
+            let (major, minor) = (r[4], r[5]);
+            let build = u16::from_be_bytes([r[6], r[7]]);
+            let ver = if build > 0 {
+                format!("{major}.{minor}.{build}")
+            } else {
+                format!("{major}.{minor}")
+            };
+            let s = if name.is_empty() {
+                ver
+            } else {
+                format!("{name} {ver}")
+            };
+            if r[0] == 0 {
+                return Ok(s);
+            }
+            if fallback.is_none() {
+                fallback = Some(s);
+            }
         }
-        let (major, minor) = (r[2], r[3]);
-        let build = u16::from_be_bytes([r[4], r[5]]);
-        if build > 0 {
-            Ok(format!("{major}.{minor}.{build}"))
-        } else {
-            Ok(format!("{major}.{minor}"))
-        }
+        fallback.ok_or_else(|| HubError::Protocol("FW 情報が取れない".into()))
     }
 
     /// BATTERY_STATUS: [残量%][次の節目][状態]。状態 1=充電中 3=満充電。
@@ -220,16 +252,23 @@ impl Session {
         }
     }
 
-    /// Fn 切替 (true = F キー優先)。
+    /// Fn 切替 (true = F キー優先)。状態は get 応答の param[1]
+    /// (実機確認 2026-11-19: Fn+Esc の物理トグルで [00 00 01 01] → [00 01 01 01])。
     pub fn fn_swap(&self) -> HubResult<bool> {
         let f = self.fn_feature().ok_or(HubError::Unsupported("Fn 切替"))?;
         let r = self.call(f, 0, &[])?;
-        Ok(r.first().copied().unwrap_or(0) != 0)
+        Ok(r.get(1).copied().unwrap_or(0) != 0)
     }
 
+    /// set は get と同じ構造を丸ごと返す形式 (実機確認 2026-11-19:
+    /// 1 バイトだけ送ると先頭バイトに吸われて状態が変わらない)。
+    /// 現在の構造を読んで param[1] だけ差し替えて書き戻す。
     pub fn set_fn_swap(&self, on: bool) -> HubResult<()> {
         let f = self.fn_feature().ok_or(HubError::Unsupported("Fn 切替"))?;
-        self.call(f, 1, &[on as u8])?;
+        let mut params = self.call(f, 0, &[])?;
+        params.resize(4, 0);
+        params[1] = on as u8;
+        self.call(f, 1, &params)?;
         Ok(())
     }
 
@@ -284,8 +323,8 @@ pub struct HidppDriver {
 }
 
 pub fn open(dev: hidapi::HidDevice, info: DeviceInfo, slot: u8) -> HubResult<HidppDriver> {
-    // HID++ long レポートは report ID + 20B。
-    let ch = Arc::new(Channel::open(dev, 21, 21));
+    // HID++ long レポートは report ID 込みで 20B (他のドライバの 65B と同じ数え方)。
+    let ch = Arc::new(Channel::open(dev, 20, 20));
     let session = Session::new(ch, slot);
     let drv = HidppDriver {
         session,
@@ -433,17 +472,33 @@ mod tests {
     }
 
     #[test]
+    fn firmware_via_entity_list() {
+        let (s, ch) = mock_session(1);
+        s.feature_map().unwrap();
+        // FW はモック表の index 4。fn0 = エンティティ数 3。
+        ch.mock_reply(&frame(1, 4, SW_ID, &[3]));
+        // fn1: [kind][名前 3B][major][minor][build]。entity 0 は kind 1 (候補)、
+        // entity 1 は kind 0 (メイン "MPK" 16.0.16) → こちらが返る。
+        ch.mock_reply(&frame(1, 4, 0x10 | SW_ID, &[1, b'B', b'L', b'1', 9, 0, 0, 16]));
+        ch.mock_reply(&frame(1, 4, 0x10 | SW_ID, &[0, b'M', b'P', b'K', 16, 0, 0, 16]));
+        assert_eq!(s.firmware().unwrap(), "MPK 16.0.16");
+    }
+
+    #[test]
     fn fn_swap_roundtrip() {
         let (s, ch) = mock_session(1);
         s.feature_map().unwrap();
-        ch.mock_reply(&frame(1, 3, SW_ID, &[1]));
+        // 状態は param[1]。[00 01 01 01] = 切替 ON。
+        ch.mock_reply(&frame(1, 3, SW_ID, &[0, 1, 1, 1]));
         assert!(s.fn_swap().unwrap());
-        ch.mock_reply(&frame(1, 3, 0x10 | SW_ID, &[0]));
+        // set は構造を読んでから param[1] だけ差し替えて書き戻す。
+        ch.mock_reply(&frame(1, 3, SW_ID, &[0, 1, 1, 1]));
+        ch.mock_reply(&frame(1, 3, 0x10 | SW_ID, &[0, 0, 1, 1]));
         s.set_fn_swap(false).unwrap();
         let sent = ch.mock_sent();
         let last = sent.last().unwrap();
-        // [0x11][slot][feature=3][func=0x17][0]
-        assert_eq!(&last[..5], &[0x11, 1, 3, 0x10 | SW_ID, 0]);
+        // [0x11][slot][feature=3][func=0x17][構造 4B: param[1]=0]
+        assert_eq!(&last[..8], &[0x11, 1, 3, 0x10 | SW_ID, 0, 0, 1, 1]);
     }
 
     #[test]
