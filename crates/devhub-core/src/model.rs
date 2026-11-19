@@ -1195,6 +1195,18 @@ pub struct DeviceState {
     pub peq: Option<Vec<PeqBand>>,
 }
 
+/// divert (転送) されたコントロールの押下イベント。割り当て先の動作は
+/// デバイスではなくホスト側が実行する機種 (HID++ のキーボード等) で、
+/// ドライバがデバイス通知から復元してキューに溜め、呼び出し側が
+/// `take_divert_events` で取り出して実行する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DivertEvent {
+    /// コントロール ID (HID++ の CID 等、ドライバの割り当て設定と同じ ID)。
+    pub cid: u16,
+    /// 押した瞬間は true、離した瞬間は false。
+    pub pressed: bool,
+}
+
 /// UI → ドライバの細粒度な変更。ドライバは**これ 1 件分だけ**を書けばよい。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Change {

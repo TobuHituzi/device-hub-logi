@@ -1023,12 +1023,22 @@ fn worker(
     // 実測で 9 チャンクの往復は ~3.4ms (litpoll)。エフェクトの動きが滑らかに見える程度。
     let mut live_lit = false;
     let mut live_at = std::time::Instant::now();
+    // divert の割り当て表 (割り当て元 CID → 割り当て先 CID)。カスタム
+    // 割り当てがある間は短い周期で起きてイベントを拾い、実行する。
+    let mut divert_map: HashMap<u16, u16> = HashMap::new();
     let send = |m: Msg| out.unbounded_send(m).is_ok();
     loop {
         let first = if travel || live_lit {
             // travel 中は深さ優先の 33ms、点灯色ポーリングも同じ 33ms 周期。
             let wait = 33;
             match rx.recv_timeout(Duration::from_millis(wait)) {
+                Ok(j) => Some(j),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else if !divert_map.is_empty() {
+            // divert の割り当てがある間は 40ms で起きてイベントを拾う。
+            match rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(j) => Some(j),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -1082,11 +1092,14 @@ fn worker(
                     }),
                 },
                 Job::Read { gen } => match driver.as_ref().map(|d| d.read()) {
-                    Some(Ok(st)) => send(Msg::State {
-                        id: id.clone(),
-                        gen,
-                        state: Box::new(st),
-                    }),
+                    Some(Ok(st)) => {
+                        divert_map = crate::divert::map_from_state(&st);
+                        send(Msg::State {
+                            id: id.clone(),
+                            gen,
+                            state: Box::new(st),
+                        })
+                    }
                     Some(Err(e)) => {
                         if matches!(e, devhub_core::backend::HubError::Disconnected) {
                             backend.invalidate(&id);
@@ -1114,6 +1127,22 @@ fn worker(
                         backend.invalidate(&id);
                         driver = None;
                     }
+                    // 割り当ての適用が成功したら divert 表も即座に合わせる
+                    // (次の読み直しを待たずにキーへ反映する)。
+                    if err.is_none() {
+                        if let Change::Setting { id: sid, value } = &c {
+                            if let Some(hex) = sid.strip_prefix("reprog_") {
+                                if let Ok(cid) = u16::from_str_radix(hex, 16) {
+                                    let choice = value.as_choice();
+                                    if choice == 0 {
+                                        divert_map.remove(&cid);
+                                    } else {
+                                        divert_map.insert(cid, choice as u16);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     send(Msg::Applied {
                         id: id.clone(),
                         err,
@@ -1125,6 +1154,7 @@ fn worker(
                         Some(d) => match d.apply(&Change::Profile(p)) {
                             Ok(()) => match d.read() {
                                 Ok(st) => {
+                                    divert_map = crate::divert::map_from_state(&st);
                                     send(Msg::State {
                                         id: id.clone(),
                                         gen,
@@ -1230,6 +1260,17 @@ fn worker(
             };
             if !ok {
                 return;
+            }
+        }
+        // divert イベントの実行: キーボードのカスタム割り当ては、押下を
+        // ホスト側で受けて割り当て先の動作を実行する (Options+ と同じ方式)。
+        if !divert_map.is_empty() {
+            if let Some(d) = &driver {
+                for ev in d.take_divert_events() {
+                    if let Some(&tid) = divert_map.get(&ev.cid) {
+                        crate::divert::execute_task(tid, ev.pressed);
+                    }
+                }
             }
         }
         // 点灯色ポーリング — 非対応ドライバは即 Unsupported を返すので

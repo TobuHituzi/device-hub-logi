@@ -226,8 +226,15 @@ impl HubBackend for RealHub {
                 Ok(d) => d,
                 Err(e) => return Err(HubError::Io(format!("open {}: {e}", spec.name))),
             };
+            // HID++ は divert イベント受信用にもう 1 本開く (失敗しても
+            // イベントが届かないだけで、ドライバ自体は使える)。
+            let listener = if spec.driver == DriverKind::Hidpp {
+                api.open_path(&path).ok()
+            } else {
+                None
+            };
             drop(api);
-            let drv = self.make_driver(spec, dev, id)?;
+            let drv = self.make_driver(spec, dev, id, listener)?;
             let same = self
                 .paths
                 .lock()
@@ -442,6 +449,7 @@ impl RealHub {
         spec: &registry::KnownDevice,
         dev: hidapi::HidDevice,
         id: &DeviceId,
+        listener: Option<hidapi::HidDevice>,
     ) -> HubResult<Arc<dyn DeviceDriver>> {
         let name = self
             .names
@@ -508,7 +516,7 @@ impl RealHub {
                 {
                     info = pi;
                 }
-                Arc::new(hidpp::open(dev, info, slot)?)
+                Arc::new(hidpp::open(dev, info, slot, listener)?)
             }
             DriverKind::Unsupported => {
                 return Err(HubError::NotImplemented("このデバイスのドライバ"))

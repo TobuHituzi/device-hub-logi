@@ -162,6 +162,12 @@ pub trait DeviceDriver: Send + Sync {
         None
     }
 
+    /// たまっている divert イベントを取り出す (取り出すと空になる)。
+    /// 対応ドライバだけが返し、既定では常に空。HID は叩かないこと。
+    fn take_divert_events(&self) -> Vec<DivertEvent> {
+        Vec::new()
+    }
+
     /// キーごとの実設定 (layout 順、mm)。取得できないドライバは Unsupported を返す。
     fn live_key_perf(&self) -> HubResult<Vec<KeyPerf>> {
         Err(HubError::Unsupported("live_key_perf"))

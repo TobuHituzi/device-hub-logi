@@ -13,6 +13,7 @@ pub mod app;
 pub mod atomic;
 pub mod audio;
 pub mod cursor;
+pub mod divert;
 pub mod fwstate;
 pub mod glass;
 pub mod keycode;

@@ -278,6 +278,11 @@ impl DeviceDriver for DemoDriver {
         Ok(self.state.lock().unwrap_or_else(|p| p.into_inner()).clone())
     }
 
+    /// デモでは divert イベントは発生しない (契約の見本として明示)。
+    fn take_divert_events(&self) -> Vec<DivertEvent> {
+        Vec::new()
+    }
+
     fn apply(&self, change: &Change) -> HubResult<()> {
         // 実機の HID 往復っぽい遅延。
         std::thread::sleep(std::time::Duration::from_millis(12));

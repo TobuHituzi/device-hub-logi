@@ -27,7 +27,8 @@
 
 use devhub_core::backend::*;
 use devhub_core::model::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::transport::Channel;
@@ -491,9 +492,86 @@ pub struct HidppDriver {
     info: Mutex<DeviceInfo>,
     /// 0x1B04 のコントロール一覧 (open 時に 1 回だけ読む。無ければ空)。
     controls: Vec<ReprogControl>,
+    /// divert イベントの受信キュー (リスナースレッドが詰める)。
+    events: Arc<Mutex<VecDeque<DivertEvent>>>,
+    /// リスナースレッドの停止フラグとハンドル (Drop で止める)。
+    listener_stop: Arc<AtomicBool>,
+    listener: Option<std::thread::JoinHandle<()>>,
 }
 
-pub fn open(dev: hidapi::HidDevice, info: DeviceInfo, slot: u8) -> HubResult<HidppDriver> {
+/// divert イベントの受信スレッド。要求用のハンドルとは別のハンドルで
+/// 読む (Windows の HID 入力は全ハンドルへ配信されるため、要求の応答を
+/// 奪わない。2026-11-20 の logidiv 実機確認でも、アプリ稼働中に別
+/// ハンドルで通知が読めた)。0x1B04 の function 0 通知
+/// (divertedButtonsEvent: 押下中 CID の u16 リスト) を差分にして
+/// 押下/解放イベントをキューへ積む。
+fn divert_listener(
+    dev: hidapi::HidDevice,
+    slot: u8,
+    reprog_idx: u8,
+    events: Arc<Mutex<VecDeque<DivertEvent>>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut prev: Vec<u16> = Vec::new();
+    let mut buf = [0u8; 64];
+    while !stop.load(Ordering::Relaxed) {
+        let n = match dev.read_timeout(&mut buf, 200) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if n < 4 {
+            continue;
+        }
+        let f = &buf[..n];
+        if f[0] != 0x11 || f[1] != slot || f[2] != reprog_idx || f[3] != 0x00 {
+            continue;
+        }
+        let mut now = Vec::new();
+        for pair in f[4..].chunks_exact(2) {
+            let cid = u16::from_be_bytes([pair[0], pair[1]]);
+            if cid == 0 {
+                break;
+            }
+            now.push(cid);
+        }
+        if now == prev {
+            continue;
+        }
+        let mut q = events.lock().unwrap_or_else(|p| p.into_inner());
+        // 暴走防止: 呼び出し側が取り出さない場合は古いものを捨てる。
+        if q.len() > 256 {
+            q.clear();
+        }
+        for cid in &now {
+            if !prev.contains(cid) {
+                q.push_back(DivertEvent { cid: *cid, pressed: true });
+            }
+        }
+        for cid in &prev {
+            if !now.contains(cid) {
+                q.push_back(DivertEvent { cid: *cid, pressed: false });
+            }
+        }
+        drop(q);
+        prev = now;
+    }
+}
+
+impl Drop for HidppDriver {
+    fn drop(&mut self) {
+        self.listener_stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.listener.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub fn open(
+    dev: hidapi::HidDevice,
+    info: DeviceInfo,
+    slot: u8,
+    listener_dev: Option<hidapi::HidDevice>,
+) -> HubResult<HidppDriver> {
     // HID++ long レポートは report ID 込みで 20B (他のドライバの 65B と同じ数え方)。
     let ch = Arc::new(Channel::open(dev, 20, 20));
     let session = Session::new(ch, slot);
@@ -501,6 +579,9 @@ pub fn open(dev: hidapi::HidDevice, info: DeviceInfo, slot: u8) -> HubResult<Hid
         session,
         info: Mutex::new(info),
         controls: Vec::new(),
+        events: Arc::new(Mutex::new(VecDeque::new())),
+        listener_stop: Arc::new(AtomicBool::new(false)),
+        listener: None,
     };
     // 名札を実機情報で埋め直す (取れなければ scan 時点のまま)。
     if let Ok((name, kind)) = drv.session.device_name_kind() {
@@ -535,6 +616,23 @@ pub fn open(dev: hidapi::HidDevice, info: DeviceInfo, slot: u8) -> HubResult<Hid
             }
         }
         drv.controls = controls;
+    }
+    // キーボードは divert イベントのリスナーを張る (割り当て先の動作は
+    // ホスト側が実行する)。リスナー用ハンドルが無い/フィーチャーが
+    // 無い場合はイベントが届かないだけで、他の機能は従来どおり。
+    let kind = drv.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+    if kind == DeviceKind::Keyboard && !drv.controls.is_empty() {
+        if let Some(ldev) = listener_dev {
+            if let Ok(map) = drv.session.feature_map() {
+                if let Some(&idx) = map.get(&F_REPROG_CONTROLS_V4) {
+                    let events = drv.events.clone();
+                    let stop = drv.listener_stop.clone();
+                    drv.listener = Some(std::thread::spawn(move || {
+                        divert_listener(ldev, slot, idx, events, stop)
+                    }));
+                }
+            }
+        }
     }
     Ok(drv)
 }
@@ -691,6 +789,11 @@ impl DeviceDriver for HidppDriver {
 
     fn battery(&self) -> HubResult<Battery> {
         self.session.battery()
+    }
+
+    fn take_divert_events(&self) -> Vec<DivertEvent> {
+        let mut q = self.events.lock().unwrap_or_else(|p| p.into_inner());
+        q.drain(..).collect()
     }
 }
 
