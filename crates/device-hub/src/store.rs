@@ -1136,6 +1136,9 @@ fn worker(
                                     let choice = value.as_choice();
                                     if choice == 0 {
                                         divert_map.remove(&cid);
+                                    } else if choice == -1 {
+                                        // 「無効」: 割り当て先 0 (何もしない)。
+                                        divert_map.insert(cid, 0);
                                     } else {
                                         divert_map.insert(cid, choice as u16);
                                     }

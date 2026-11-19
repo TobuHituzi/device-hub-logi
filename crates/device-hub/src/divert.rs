@@ -16,6 +16,8 @@ use std::collections::HashMap;
 
 /// 状態スナップショットから divert 対象表 (割り当て元 CID → 割り当て先
 /// CID) を作る。`reprog_*` 設定で「既定」(0) 以外が選ばれているもの。
+/// 「無効」(-1) は割り当て先 0 (実行側で何もしない番兵) として入れる
+/// — イベント自体は拾わないと、キーを離した判定が残るため。
 pub fn map_from_state(st: &DeviceState) -> HashMap<u16, u16> {
     let mut out = HashMap::new();
     for (id, v) in &st.settings {
@@ -23,7 +25,9 @@ pub fn map_from_state(st: &DeviceState) -> HashMap<u16, u16> {
             if let (Ok(cid), SettingValue::Choice(choice)) =
                 (u16::from_str_radix(hex, 16), v)
             {
-                if *choice != 0 {
+                if *choice == -1 {
+                    out.insert(cid, 0);
+                } else if *choice != 0 {
                     out.insert(cid, *choice as u16);
                 }
             }

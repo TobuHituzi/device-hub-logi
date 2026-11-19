@@ -659,6 +659,19 @@ fn choice_for_task(cid: u16, tid: u16) -> i64 {
     }
 }
 
+/// fn2 の報告 (フラグ, 割り当て先) → 表示する選択肢の値。
+/// 「無効」(-1) は、割り当て先が自分自身で divert が立っている状態
+/// (押下がホストへ転送され、ホストが何もしない = キーが効かない)。
+/// 無効にできるのはキーボードの divert 可能なキーだけなので、呼び出し側が
+/// `can_disable` でそれを伝える。
+fn choice_for_reporting(cid: u16, flags: u8, tid: u16, can_disable: bool) -> i64 {
+    if can_disable && tid == cid && flags & 0x01 != 0 {
+        -1
+    } else {
+        choice_for_task(cid, tid)
+    }
+}
+
 impl DeviceDriver for HidppDriver {
     fn info(&self) -> DeviceInfo {
         let mut i = self.info.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -696,7 +709,8 @@ impl DeviceDriver for HidppDriver {
             ));
         }
         // ボタン・キーの割り当て (0x1B04)。選択肢は自機のコントロール一覧 +
-        // 「既定」。値 = 割り当て先の CID (0 = 既定)。
+        // 「既定」。値 = 割り当て先の CID (0 = 既定)。キーボードの divert
+        // 可能なキーには「無効」(-1) も出す (divert してホストが飲み込む)。
         if !self.controls.is_empty() {
             let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
             let sec = if kind == DeviceKind::Keyboard {
@@ -711,12 +725,24 @@ impl DeviceDriver for HidppDriver {
                     .map(|c| ChoiceOpt::new(c.cid as i64, control_label(c.cid))),
             );
             for c in &self.controls {
-                caps.settings.push(SettingSpec::choice(
+                let can_disable = kind == DeviceKind::Keyboard && c.divertable();
+                let mut opts = options.clone();
+                if can_disable {
+                    opts.insert(1, ChoiceOpt::new(-1, "無効"));
+                }
+                let mut s = SettingSpec::choice(
                     &format!("reprog_{:04x}", c.cid),
                     sec,
                     &format!("{} の割り当て", control_label(c.cid)),
-                    options.clone(),
-                ));
+                    opts,
+                );
+                if can_disable {
+                    s.help = Some(
+                        "「無効」は押しても何も起きなくします (このアプリが起動している間だけ)"
+                            .into(),
+                    );
+                }
+                caps.settings.push(s);
             }
         }
         caps
@@ -730,11 +756,13 @@ impl DeviceDriver for HidppDriver {
         if let Ok(v) = self.session.pointer_speed() {
             settings.insert("pointer_speed".to_string(), SettingValue::Num(v));
         }
+        let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
         for c in &self.controls {
-            if let Ok((_, tid)) = self.session.control_reporting(c.cid) {
+            if let Ok((flags, tid)) = self.session.control_reporting(c.cid) {
+                let can_disable = kind == DeviceKind::Keyboard && c.divertable();
                 settings.insert(
                     format!("reprog_{:04x}", c.cid),
-                    SettingValue::Choice(choice_for_task(c.cid, tid)),
+                    SettingValue::Choice(choice_for_reporting(c.cid, flags, tid, can_disable)),
                 );
             }
         }
@@ -763,12 +791,13 @@ impl DeviceDriver for HidppDriver {
                         .and_then(|h| u16::from_str_radix(h, 16).ok())
                         .ok_or(HubError::Unsupported("その設定"))?;
                     let choice = value.as_choice();
-                    let task = task_for_choice(cid, choice);
                     // キーボードの divert 可能なキーは、カスタム割り当て時に
                     // divert も有効にしないと押下がホストに届かず動作が
                     // 変わらない (実機確認 2026-11-20)。既定に戻すときは
-                    // divert も解除する。マウス側はファームが置換する
-                    // ため従来どおり割り当てだけを書く。
+                    // divert も解除する。「無効」(-1) は割り当て先を自分自身
+                    // にして divert を立て、押下をホストが飲み込む形にする。
+                    // マウス側はファームが置換するため従来どおり割り当て
+                    // だけを書く。
                     let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
                     let divertable = self
                         .controls
@@ -776,10 +805,18 @@ impl DeviceDriver for HidppDriver {
                         .find(|c| c.cid == cid)
                         .is_some_and(|c| c.divertable());
                     if kind == DeviceKind::Keyboard && divertable {
-                        self.session
-                            .set_control_task_and_divert(cid, task, choice != 0)
+                        if choice == -1 {
+                            self.session.set_control_task_and_divert(cid, cid, true)
+                        } else {
+                            self.session.set_control_task_and_divert(
+                                cid,
+                                task_for_choice(cid, choice),
+                                choice != 0,
+                            )
+                        }
                     } else {
-                        self.session.set_control_task(cid, task)
+                        self.session
+                            .set_control_task(cid, task_for_choice(cid, choice))
                     }
                 }
             },
@@ -975,6 +1012,19 @@ mod tests {
         assert_eq!(choice_for_task(0x0053, 0x0000), 0);
         assert_eq!(choice_for_task(0x0053, 0x0053), 0);
         assert_eq!(choice_for_task(0x0053, 0x0056), 0x0056);
+    }
+
+    #[test]
+    fn reporting_choice_maps_disabled_state() {
+        // 自分自身への割り当て + divert 中 = 「無効」(-1)。
+        assert_eq!(choice_for_reporting(0x00D4, 0x01, 0x00D4, true), -1);
+        // divert が無ければ同じ割り当てでも「既定」。
+        assert_eq!(choice_for_reporting(0x00D4, 0x00, 0x00D4, true), 0);
+        // 無効にできない側 (マウス等) は divert があっても「既定」。
+        assert_eq!(choice_for_reporting(0x0053, 0x01, 0x0053, false), 0);
+        // カスタム割り当ては divert の有無によらずその値。
+        assert_eq!(choice_for_reporting(0x00D4, 0x01, 0x00E5, true), 0x00E5);
+        assert_eq!(choice_for_reporting(0x00D4, 0x00, 0x0000, true), 0);
     }
 
     #[test]
