@@ -362,15 +362,50 @@ impl Session {
         }
         self.set_control_reporting(cid, r[2], tid)
     }
+
+    /// 割り当て先と divert (転送) をまとめて書き込む (fn2 読み替え書き)。
+    /// キーボードの特殊キーは割り当て先を書き換えただけでは動作が変わらず、
+    /// divert を有効にして押下イベントをホスト側が受け取る必要がある
+    /// (実機確認 2026-11-20、K860 の検索キー)。マウスのボタン同士の
+    /// 割り当てはファーム側で置換されるため divert は不要。
+    pub fn set_control_task_and_divert(&self, cid: u16, tid: u16, divert: bool) -> HubResult<()> {
+        let r = self.call_retry(F_REPROG_CONTROLS_V4, 2, &cid.to_be_bytes())?;
+        if r.len() < 5 {
+            return Err(HubError::Protocol("割り当て報告の応答が短い".into()));
+        }
+        self.set_control_reporting(cid, divert_flags(r[2], divert), tid)
+    }
+}
+
+/// fn3 のフラグバイトにおける divert の読み替え。bit0 が
+/// temporaryDiverted の値、bit1 が changeTemporaryDivert で、bit0 を
+/// 変更するときは bit1 を一緒に立てる (実機確認 2026-11-20: 立てると
+/// 読み戻しが 0x01 になり、押下が divertedButtonsEvent で届いた)。
+/// それ以外のビットは現在の値を保つ。
+fn divert_flags(current: u8, divert: bool) -> u8 {
+    if divert {
+        current | 0x03
+    } else {
+        (current & !0x01) | 0x02
+    }
 }
 
 /// REPROG CONTROLS V4 (0x1B04) のコントロール 1 件 (fn1 の情報)。
-/// `raw` は解釈前の末尾バイト列 (フラグ・位置など)。
+/// `raw` は末尾バイト列 (先頭がフラグ、残りは位置など解釈前の値)。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReprogControl {
     pub cid: u16,
     pub tid: u16,
     pub raw: Vec<u8>,
+}
+
+impl ReprogControl {
+    /// divert (転送) ができるコントロールか。fn1 フラグ (raw[0]) の
+    /// bit5 が根拠 (公開仕様のフラグ定義。K860 の検索キーは 0x7A で
+    /// bit5 が立っていた)。
+    pub fn divertable(&self) -> bool {
+        self.raw.first().is_some_and(|f| f & 0x20 != 0)
+    }
 }
 
 /// よく知られた CID の表示名 (HID++ の公開仕様にあるマウスボタンの ID)。
@@ -479,6 +514,26 @@ pub fn open(dev: hidapi::HidDevice, info: DeviceInfo, slot: u8) -> HubResult<Hid
         drv.info.lock().unwrap_or_else(|p| p.into_inner()).firmware = Some(fw);
     }
     if let Ok(controls) = drv.session.reprog_controls() {
+        // キーボードの特殊キーは、割り当て済みの間だけ divert が要る
+        // (一時 divert はホストが受け取る前提の仕組み)。open の時点で
+        // カスタム割り当て済みの divert 可能キーを読み直し、divert が
+        // 落ちていれば入れ直す (アプリ再起動やデバイス再接続で割り当て
+        // 表示だけが残る状態を防ぐ)。
+        let kind = drv.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+        if kind == DeviceKind::Keyboard {
+            for c in &controls {
+                if !c.divertable() {
+                    continue;
+                }
+                if let Ok((flags, tid)) = drv.session.control_reporting(c.cid) {
+                    if tid != 0 && tid != c.cid && flags & 0x01 == 0 {
+                        let _ = drv
+                            .session
+                            .set_control_reporting(c.cid, flags | 0x03, tid);
+                    }
+                }
+            }
+        }
         drv.controls = controls;
     }
     Ok(drv)
@@ -609,8 +664,25 @@ impl DeviceDriver for HidppDriver {
                         .strip_prefix("reprog_")
                         .and_then(|h| u16::from_str_radix(h, 16).ok())
                         .ok_or(HubError::Unsupported("その設定"))?;
-                    self.session
-                        .set_control_task(cid, task_for_choice(cid, value.as_choice()))
+                    let choice = value.as_choice();
+                    let task = task_for_choice(cid, choice);
+                    // キーボードの divert 可能なキーは、カスタム割り当て時に
+                    // divert も有効にしないと押下がホストに届かず動作が
+                    // 変わらない (実機確認 2026-11-20)。既定に戻すときは
+                    // divert も解除する。マウス側はファームが置換する
+                    // ため従来どおり割り当てだけを書く。
+                    let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+                    let divertable = self
+                        .controls
+                        .iter()
+                        .find(|c| c.cid == cid)
+                        .is_some_and(|c| c.divertable());
+                    if kind == DeviceKind::Keyboard && divertable {
+                        self.session
+                            .set_control_task_and_divert(cid, task, choice != 0)
+                    } else {
+                        self.session.set_control_task(cid, task)
+                    }
                 }
             },
             _ => Err(HubError::Unsupported("その変更")),
@@ -800,6 +872,53 @@ mod tests {
         assert_eq!(choice_for_task(0x0053, 0x0000), 0);
         assert_eq!(choice_for_task(0x0053, 0x0053), 0);
         assert_eq!(choice_for_task(0x0053, 0x0056), 0x0056);
+    }
+
+    #[test]
+    fn divert_flags_math() {
+        // 有効化: 値 (bit0) と変更ビット (bit1) を両方立てる。
+        assert_eq!(divert_flags(0x00, true), 0x03);
+        // 解除: 値を落として変更ビットだけ立てる。
+        assert_eq!(divert_flags(0x01, false), 0x02);
+        assert_eq!(divert_flags(0x00, false), 0x02);
+        // 無関係のビットは保つ。
+        assert_eq!(divert_flags(0x20, true), 0x23);
+        assert_eq!(divert_flags(0x21, false), 0x22);
+    }
+
+    #[test]
+    fn divertable_comes_from_fn1_flags() {
+        // K860 の検索キー (実機採取): フラグ 0x7A は bit5 が立つ。
+        let kb = ReprogControl { cid: 0x00D4, tid: 0x00B1, raw: vec![0x7A, 0x06] };
+        assert!(kb.divertable());
+        // MX Ergo の左ボタン (実機採取): フラグ 0x11 は bit5 が落ちる。
+        let ms = ReprogControl { cid: 0x0050, tid: 0x0038, raw: vec![0x11, 0x00] };
+        assert!(!ms.divertable());
+    }
+
+    #[test]
+    fn set_control_task_and_divert_writes_divert_bits() {
+        let (s, ch) = mock_session_reprog(1);
+        // 有効化: fn2 (フラグ 0x00) → fn3 はフラグ 0x03 で書く。
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x00, 0x00, 0x0A]));
+        ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
+        s.set_control_task_and_divert(0x00D4, 0x00E5, true).unwrap();
+        let sent = ch.mock_sent();
+        let last = sent.last().unwrap();
+        assert_eq!(
+            &last[..9],
+            &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0xD4, 0x03, 0x00, 0xE5]
+        );
+        // 解除: fn2 (フラグ 0x01) → fn3 はフラグ 0x02 で書く。
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x01, 0x00, 0xE5]));
+        ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
+        s.set_control_task_and_divert(0x00D4, 0x00D4, false).unwrap();
+        let sent = ch.mock_sent();
+        let last = sent.last().unwrap();
+        assert_eq!(
+            &last[..9],
+            &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0xD4, 0x02, 0x00, 0xD4]
+        );
     }
 
     #[test]
