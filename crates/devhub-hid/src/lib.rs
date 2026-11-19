@@ -286,7 +286,7 @@ impl RealHub {
                     names.insert(info.id.0.clone(), info.name.clone());
                     out.push(info.clone());
                 }
-                // 一部だけ見つかっている場合に備え、前回のプローブから 60 秒以上
+                // 一部だけ見つかっている場合に備え、前回のプローブから 20 秒以上
                 // 空いていたら裏で再プローブして結果をマージする
                 // (寝ていた機器が後から起きてくるため)。
                 let stale = self
@@ -294,7 +294,7 @@ impl RealHub {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .get(&base_id.0)
-                    .map(|t| t.elapsed() > std::time::Duration::from_secs(60))
+                    .map(|t| t.elapsed() > std::time::Duration::from_secs(20))
                     .unwrap_or(true);
                 let busy = self
                     .hidpp_busy
@@ -380,26 +380,36 @@ impl RealHub {
             if let Ok(api) = hidapi::HidApi::new() {
                 if let Ok(dev) = api.open_path(&path_owned) {
                     let ch = Arc::new(transport::Channel::open(dev, 20, 20));
+                    let to_info = |p: hidpp::ProbedDevice| DeviceInfo {
+                        id: DeviceId(format!("{base}#s{}", p.slot)),
+                        kind: p.kind,
+                        name: p.name.clone(),
+                        vendor: "Logitech".into(),
+                        model: slugify(&p.name),
+                        vid,
+                        pid,
+                        transport: Transport::Wireless24G,
+                        firmware: p.firmware,
+                        dongle_firmware: None,
+                        serial: None,
+                        driver: DriverKind::Hidpp,
+                        battery: p.battery,
+                        supported: true,
+                        asleep: false,
+                        board_id: None,
+                    };
+                    // 1 巡目で無応答だったスロットは、機器が通信で目覚めることが
+                    // あるので、もう 1 巡だけ探り直す。
+                    let mut missed: Vec<u8> = Vec::new();
                     for slot in 1..=6u8 {
+                        match hidpp::probe_slot(&ch, slot) {
+                            Some(p) => infos.push(to_info(p)),
+                            None => missed.push(slot),
+                        }
+                    }
+                    for slot in missed {
                         if let Some(p) = hidpp::probe_slot(&ch, slot) {
-                            infos.push(DeviceInfo {
-                                id: DeviceId(format!("{base}#s{slot}")),
-                                kind: p.kind,
-                                name: p.name.clone(),
-                                vendor: "Logitech".into(),
-                                model: slugify(&p.name),
-                                vid,
-                                pid,
-                                transport: Transport::Wireless24G,
-                                firmware: p.firmware,
-                                dongle_firmware: None,
-                                serial: None,
-                                driver: DriverKind::Hidpp,
-                                battery: p.battery,
-                                supported: true,
-                                asleep: false,
-                                board_id: None,
-                            });
+                            infos.push(to_info(p));
                         }
                     }
                 }
