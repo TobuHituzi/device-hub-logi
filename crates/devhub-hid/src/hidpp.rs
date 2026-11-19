@@ -23,7 +23,7 @@
 //! - ポインタ速度: `0x2205` (POINTER_SPEED、倍率は 256 倍の固定小数点)
 //! - 電池: `0x1000` (BATTERY_STATUS)
 //!
-//! ボタン/キーの割り当て変更 (`0x1B04` REPROG CONTROLS V4) は次フェーズ。
+//! ボタン/キーの割り当て変更 (`0x1B04` REPROG CONTROLS V4) も実装済み。
 
 use devhub_core::backend::*;
 use devhub_core::model::*;
@@ -39,6 +39,7 @@ pub const F_FEATURE_SET: u16 = 0x0001;
 pub const F_DEVICE_FW_VERSION: u16 = 0x0003;
 pub const F_DEVICE_NAME: u16 = 0x0005;
 pub const F_BATTERY_STATUS: u16 = 0x1000;
+pub const F_REPROG_CONTROLS_V4: u16 = 0x1B04;
 pub const F_POINTER_SPEED: u16 = 0x2205;
 pub const F_FN_INVERSION: u16 = 0x40A0;
 pub const F_K375S_FN_INVERSION: u16 = 0x40A3;
@@ -286,6 +287,88 @@ impl Session {
         self.call(F_POINTER_SPEED, 1, &raw.to_be_bytes())?;
         Ok(())
     }
+
+    /// REPROG CONTROLS V4: コントロール一覧 (fn0 = 数、fn1(idx) = 情報)。
+    /// 情報は [CID(2B)][TID(2B)][フラグ等] (実機確認 2026-11-19:
+    /// K860 は 24 件、MX Ergo は 9 件)。末尾バイトの解釈は報告系 (fn2) の
+    /// 形式が確定してから行うため、生のまま保持する。
+    pub fn reprog_controls(&self) -> HubResult<Vec<ReprogControl>> {
+        let count = self
+            .call(F_REPROG_CONTROLS_V4, 0, &[])?
+            .first()
+            .copied()
+            .unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count.min(64) {
+            let r = self.call(F_REPROG_CONTROLS_V4, 1, &[i])?;
+            if r.len() < 4 {
+                continue;
+            }
+            out.push(ReprogControl {
+                cid: u16::from_be_bytes([r[0], r[1]]),
+                tid: u16::from_be_bytes([r[2], r[3]]),
+                raw: r[4..].to_vec(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// REPROG CONTROLS V4: 現在の割り当て報告 (fn2)。(フラグ, 割り当て先)。
+    /// 引数はインデックスではなく CID (実機確認 2026-11-19: インデックス形式は
+    /// エラーになる)。応答は [CID(2B)][フラグ][割り当て先(2B)]。
+    pub fn control_reporting(&self, cid: u16) -> HubResult<(u8, u16)> {
+        let r = self.call(F_REPROG_CONTROLS_V4, 2, &cid.to_be_bytes())?;
+        if r.len() < 5 {
+            return Err(HubError::Protocol("割り当て報告の応答が短い".into()));
+        }
+        Ok((r[2], u16::from_be_bytes([r[3], r[4]])))
+    }
+
+    /// REPROG CONTROLS V4: 割り当て報告を書き込む (fn3)。
+    /// 形式は fn2 の応答と対称 (実機確認 2026-11-19: 往復成功)。
+    pub fn set_control_reporting(&self, cid: u16, flags: u8, tid: u16) -> HubResult<()> {
+        let mut p = cid.to_be_bytes().to_vec();
+        p.push(flags);
+        p.extend_from_slice(&tid.to_be_bytes());
+        self.call(F_REPROG_CONTROLS_V4, 3, &p)?;
+        Ok(())
+    }
+
+    /// 割り当て先だけを変える (フラグは現在の値を保つ読み替え書き)。
+    pub fn set_control_task(&self, cid: u16, tid: u16) -> HubResult<()> {
+        let (flags, _) = self.control_reporting(cid)?;
+        self.set_control_reporting(cid, flags, tid)
+    }
+}
+
+/// REPROG CONTROLS V4 (0x1B04) のコントロール 1 件 (fn1 の情報)。
+/// `raw` は解釈前の末尾バイト列 (フラグ・位置など)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReprogControl {
+    pub cid: u16,
+    pub tid: u16,
+    pub raw: Vec<u8>,
+}
+
+/// よく知られた CID の表示名 (HID++ の公開仕様にあるマウスボタンの ID)。
+/// 表に無いものは `None` (呼び出し側で「コントロール XXXX」と出す)。
+/// 名前が確実なものだけを載せ、推測で増やさない。
+pub fn control_name(cid: u16) -> Option<&'static str> {
+    Some(match cid {
+        0x0050 => "左ボタン",
+        0x0051 => "右ボタン",
+        0x0052 => "中ボタン",
+        0x0053 => "戻るボタン",
+        0x0056 => "進むボタン",
+        _ => return None,
+    })
+}
+
+/// コントロールの表示名 (名前表 → 汎用表記)。
+fn control_label(cid: u16) -> String {
+    control_name(cid)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("コントロール {cid:04X}"))
 }
 
 // ------------------------------------------------------------------ プローブ
@@ -320,15 +403,18 @@ pub fn probe_slot(ch: &Arc<Channel>, slot: u8) -> Option<ProbedDevice> {
 pub struct HidppDriver {
     session: Session,
     info: Mutex<DeviceInfo>,
+    /// 0x1B04 のコントロール一覧 (open 時に 1 回だけ読む。無ければ空)。
+    controls: Vec<ReprogControl>,
 }
 
 pub fn open(dev: hidapi::HidDevice, info: DeviceInfo, slot: u8) -> HubResult<HidppDriver> {
     // HID++ long レポートは report ID 込みで 20B (他のドライバの 65B と同じ数え方)。
     let ch = Arc::new(Channel::open(dev, 20, 20));
     let session = Session::new(ch, slot);
-    let drv = HidppDriver {
+    let mut drv = HidppDriver {
         session,
         info: Mutex::new(info),
+        controls: Vec::new(),
     };
     // 名札を実機情報で埋め直す (取れなければ scan 時点のまま)。
     if let Ok((name, kind)) = drv.session.device_name_kind() {
@@ -340,6 +426,9 @@ pub fn open(dev: hidapi::HidDevice, info: DeviceInfo, slot: u8) -> HubResult<Hid
     }
     if let Ok(fw) = drv.session.firmware() {
         drv.info.lock().unwrap_or_else(|p| p.into_inner()).firmware = Some(fw);
+    }
+    if let Ok(controls) = drv.session.reprog_controls() {
+        drv.controls = controls;
     }
     Ok(drv)
 }
@@ -380,6 +469,30 @@ impl DeviceDriver for HidppDriver {
                 "倍",
             ));
         }
+        // ボタン・キーの割り当て (0x1B04)。選択肢は自機のコントロール一覧 +
+        // 「既定」。値 = 割り当て先の CID (0 = 既定)。
+        if !self.controls.is_empty() {
+            let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+            let sec = if kind == DeviceKind::Keyboard {
+                section::KEYBOARD
+            } else {
+                section::CLICK
+            };
+            let mut options = vec![ChoiceOpt::new(0, "既定")];
+            options.extend(
+                self.controls
+                    .iter()
+                    .map(|c| ChoiceOpt::new(c.cid as i64, control_label(c.cid))),
+            );
+            for c in &self.controls {
+                caps.settings.push(SettingSpec::choice(
+                    &format!("reprog_{:04x}", c.cid),
+                    sec,
+                    &format!("{} の割り当て", control_label(c.cid)),
+                    options.clone(),
+                ));
+            }
+        }
         caps
     }
 
@@ -390,6 +503,14 @@ impl DeviceDriver for HidppDriver {
         }
         if let Ok(v) = self.session.pointer_speed() {
             settings.insert("pointer_speed".to_string(), SettingValue::Num(v));
+        }
+        for c in &self.controls {
+            if let Ok((_, tid)) = self.session.control_reporting(c.cid) {
+                settings.insert(
+                    format!("reprog_{:04x}", c.cid),
+                    SettingValue::Choice(tid as i64),
+                );
+            }
         }
         Ok(DeviceState {
             profile: ProfileState {
@@ -409,7 +530,15 @@ impl DeviceDriver for HidppDriver {
             Change::Setting { id, value } => match id.as_str() {
                 "fn_swap" => self.session.set_fn_swap(value.as_bool()),
                 "pointer_speed" => self.session.set_pointer_speed(value.as_num()),
-                _ => Err(HubError::Unsupported("その設定")),
+                _ => {
+                    // reprog_{cid:04x} = ボタン・キーの割り当て変更。
+                    let cid = id
+                        .strip_prefix("reprog_")
+                        .and_then(|h| u16::from_str_radix(h, 16).ok())
+                        .ok_or(HubError::Unsupported("その設定"))?;
+                    self.session
+                        .set_control_task(cid, value.as_choice() as u16)
+                }
             },
             _ => Err(HubError::Unsupported("その変更")),
         }
@@ -499,6 +628,66 @@ mod tests {
         let last = sent.last().unwrap();
         // [0x11][slot][feature=3][func=0x17][構造 4B: param[1]=0]
         assert_eq!(&last[..8], &[0x11, 1, 3, 0x10 | SW_ID, 0, 0, 1, 1]);
+    }
+
+    /// 0x1B04 が index 5 にあるモックセッション (フィーチャー表は構築済み)。
+    fn mock_session_reprog(slot: u8) -> (Session, Arc<Channel>) {
+        let ch = Arc::new(Channel::mock());
+        ch.mock_reply(&frame(slot, 0, SW_ID, &[1, 0]));
+        ch.mock_reply(&frame(slot, 1, SW_ID, &[6]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x00, 0x00, 0]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x00, 0x01, 0]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x10, 0x00, 0]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x40, 0xA3, 0]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x00, 0x03, 0]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x1B, 0x04, 0]));
+        let s = Session::new(ch.clone(), slot);
+        s.feature_map().unwrap();
+        (s, ch)
+    }
+
+    #[test]
+    fn reprog_controls_parse() {
+        // 実機 (MX Ergo) で採取したフレームで検証する。0x1B04 は index 5。
+        let (s, ch) = mock_session_reprog(4);
+        ch.mock_reply(&frame(4, 5, SW_ID, &[2]));
+        ch.mock_reply(&frame(
+            4,
+            5,
+            0x10 | SW_ID,
+            &[0x00, 0x50, 0x00, 0x38, 0x11, 0x00, 0x01, 0x01],
+        ));
+        ch.mock_reply(&frame(
+            4,
+            5,
+            0x10 | SW_ID,
+            &[0x00, 0x52, 0x00, 0x3A, 0x71, 0x00, 0x02, 0x03, 0x01],
+        ));
+        let cs = s.reprog_controls().unwrap();
+        assert_eq!(cs.len(), 2);
+        assert_eq!(cs[0].cid, 0x0050);
+        assert_eq!(cs[0].tid, 0x0038);
+        assert_eq!(cs[1].cid, 0x0052);
+        assert_eq!(cs[1].raw[0], 0x71);
+    }
+
+    #[test]
+    fn reprog_reporting_roundtrip() {
+        let (s, ch) = mock_session_reprog(4);
+        // fn2: [CID][フラグ][割り当て先] (実機フレーム)。
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x01, 0x00, 0x53]));
+        assert_eq!(s.control_reporting(0x0053).unwrap(), (1, 0x0053));
+        // set_control_task は fn2 でフラグを読んでから fn3 で割り当て先だけ書く。
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x01, 0x00, 0x53]));
+        ch.mock_reply(&frame(4, 5, 0x30 | SW_ID, &[]));
+        s.set_control_task(0x0053, 0x0056).unwrap();
+        let sent = ch.mock_sent();
+        let last = sent.last().unwrap();
+        // [0x11][slot][feature=5][func=0x37][CID][フラグ][新しい割り当て先]
+        assert_eq!(
+            &last[..9],
+            &[0x11, 4, 5, 0x30 | SW_ID, 0x00, 0x53, 0x01, 0x00, 0x56]
+        );
     }
 
     #[test]
