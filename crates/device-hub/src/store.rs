@@ -31,6 +31,10 @@ pub enum Msg {
         id: DeviceId,
         info: DeviceInfo,
         caps: Box<Capabilities>,
+        /// スリープ復帰で開き直した場合は true (初回オープンでは false)。
+        /// 復帰時は揮発性設定 (ポインタ速度など) が既定に戻っているため、
+        /// ストア側で前回状態の復元をもう一度行う合図になる。
+        woke: bool,
     },
     OpenFailed {
         id: DeviceId,
@@ -471,6 +475,17 @@ impl Hub {
         }
     }
 
+    /// HID++ 専用の起床検知ポーリング (電池ポーリングより高頻度)。
+    /// HID++ は info() の応答可否で asleep が分かり、復帰を検知したら
+    /// ワーカーが開き直し＋前回状態の復元を行う。電池残量の更新も兼ねる。
+    pub fn poll_wake(&self) {
+        for s in self.sessions.values() {
+            if s.ready() && s.info.driver == DriverKind::Hidpp {
+                let _ = s.tx.send(Job::Battery);
+            }
+        }
+    }
+
     pub fn set_travel(&mut self, id: &DeviceId, on: bool) {
         if let Some(s) = self.sessions.get_mut(id) {
             if s.travel_on != on {
@@ -695,8 +710,14 @@ impl Hub {
                 self.scanned = true;
                 Some((format!("デバイスの列挙に失敗: {e}"), true))
             }
-            Msg::Opened { id, info, caps } => {
+            Msg::Opened { id, info, caps, woke } => {
                 if let Some(s) = self.sessions.get_mut(&id) {
+                    if woke {
+                        // スリープ復帰で開き直した。揮発性設定 (ポインタ
+                        // 速度など) はデバイス側で既定に戻っているので、
+                        // 続く状態読み込みで前回状態の復元をもう一度行う。
+                        s.restored = false;
+                    }
                     if let Some(d) = self.devices.iter_mut().find(|d| d.id == id) {
                         d.asleep = info.asleep;
                         // ドングル内側機種の確定で name/model が変わりうる
@@ -785,21 +806,24 @@ impl Hub {
                     s.status = Status::Ready;
                     if self.restore_last {
                         // 前回の状態として保存する (読みが欠けても項目を落とさ
-                        // ないマージ保存)。復元はセッションごとに最初の起きて
-                        // いる読み込みで 1 回だけ、保存済みとの差分を適用する
+                        // ないマージ保存)。復元は起きている読み込みで、初回と
+                        // スリープ復帰ごと (Opened の woke で restored が戻る)
+                        // に保存済みとの差分を適用する
                         // (寝ている間の部分的な読みでは書き込みが失敗するだけ
                         // なので、復帰後の読み込みまで持ち越す)。
-                        crate::laststate::save(&s.info.model, &st);
+                        // 復元の判定は保存より先に、保存済みの値で行う。復帰
+                        // 直後の読みは揮発性設定が既定に戻っており、先に保存
+                        // すると保存側まで既定値で上書きされて復元できない。
+                        let saved = crate::laststate::load(&s.info.model);
                         if !s.restored && !s.info.asleep {
                             s.restored = true;
-                            if let (Some(caps), Some(saved)) =
-                                (&s.caps, crate::laststate::load(&s.info.model))
-                            {
-                                if state_compatible(caps, &saved).is_ok() {
-                                    restore = diff_changes(caps, &st, &saved);
+                            if let (Some(caps), Some(saved)) = (&s.caps, &saved) {
+                                if state_compatible(caps, saved).is_ok() {
+                                    restore = diff_changes(caps, &st, saved);
                                 }
                             }
                         }
+                        crate::laststate::save(&s.info.model, &st);
                     }
                     if s.read_notify {
                         s.read_notify = false;
@@ -1173,6 +1197,7 @@ fn worker(
                             id: id.clone(),
                             info,
                             caps: Box::new(caps),
+                            woke: false,
                         })
                     }
                     Err(e) => send(Msg::OpenFailed {
@@ -1333,6 +1358,7 @@ fn worker(
                                             id: id.clone(),
                                             info: info2,
                                             caps: Box::new(caps2),
+                                            woke: true,
                                         });
                                     }
                                 }
