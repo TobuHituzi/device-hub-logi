@@ -260,6 +260,45 @@ impl Shell {
                 )),
         );
 
+        let startup = ui::card_titled("起動", "power", None).child(
+            ui::body()
+                .pb(px(12.))
+                .child(ui::row_first(
+                    "Windows 起動時に自動起動",
+                    Some("サインインすると自動で起動します (レジストリの Run キーに登録)"),
+                    ui::toggle("autostart", self.prefs.autostart, cx, |this, on, cx| {
+                        match crate::autostart::set_enabled(on) {
+                            Ok(()) => {
+                                this.prefs.autostart = on;
+                                this.prefs.save();
+                                this.sync_tray(cx);
+                            }
+                            Err(e) => this.toast(
+                                format!("自動起動の設定に失敗しました: {e}"),
+                                true,
+                                cx,
+                            ),
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .child(ui::row(
+                    "起動時はタスクトレイに格納",
+                    Some("ウィンドウを出さず、タスクトレイのアイコンから開きます"),
+                    ui::toggle(
+                        "start-in-tray",
+                        self.prefs.start_in_tray,
+                        cx,
+                        |this, on, cx| {
+                            this.prefs.start_in_tray = on;
+                            this.prefs.save();
+                            this.sync_tray(cx);
+                            cx.notify();
+                        },
+                    ),
+                )),
+        );
+
         let about = ui::card_titled("このアプリについて", "info", None).child(
             ui::body()
                 .pb(px(14.))
@@ -283,12 +322,19 @@ impl Shell {
                     .pt(px(theme::PAGE_TOP))
                     .pb(px(theme::PAGE_BOT))
                     .child(ui::title("アプリ設定"))
-                    .child(ui::grid2(vec![
-                        look.into_any_element(),
-                        backend.into_any_element(),
-                        fw.into_any_element(),
-                        about.into_any_element(),
-                    ])),
+                    .child(ui::grid2({
+                        let mut cards = vec![
+                            look.into_any_element(),
+                            backend.into_any_element(),
+                        ];
+                        // 起動まわりは Windows 専用 (レジストリ/トレイ)。
+                        if cfg!(windows) {
+                            cards.push(startup.into_any_element());
+                        }
+                        cards.push(fw.into_any_element());
+                        cards.push(about.into_any_element());
+                        cards
+                    })),
             )
     }
 }

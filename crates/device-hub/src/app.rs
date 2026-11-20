@@ -391,6 +391,10 @@ pub struct Shell {
     pub auto_form: crate::pages::auto::AutoForm,
 
     toast_timer: bool,
+    /// タスクトレイアイコン (自動起動/トレイ格納が有効な間だけ出す)。
+    tray: Option<crate::tray::Tray>,
+    /// ウィンドウをトレイに格納中か (起動時格納で立て、トレイの「開く」で下ろす)。
+    in_tray: bool,
     /// 自窓の HWND — 最小化/背面中にワーキングセットを OS へ返すために使う。
     #[cfg(windows)]
     hwnd: isize,
@@ -615,7 +619,7 @@ impl Shell {
             endpoint: 0x80 | prefs.usb_ep.clamp(1, 15),
             report: u8::try_from(prefs.usb_report).ok(),
         };
-        Self {
+        let mut shell = Self {
             hub,
             prefs,
             route,
@@ -670,6 +674,8 @@ impl Shell {
             proc_retry: Default::default(),
             auto_form: Default::default(),
             toast_timer: false,
+            tray: None,
+            in_tray: false,
             #[cfg(windows)]
             hwnd: window_hwnd(window),
             #[cfg(windows)]
@@ -688,7 +694,30 @@ impl Shell {
             last_window_active: true,
             poll_trial: None,
             poll_meas_result: None,
+        };
+        // トレイ格納で起動する場合は、アイコンを出してから窓を隠す。
+        if shell.prefs.autostart || shell.prefs.start_in_tray {
+            shell.start_tray(cx);
         }
+        if shell.prefs.start_in_tray && shell.tray.is_some() {
+            shell.in_tray = true;
+            #[cfg(windows)]
+            crate::tray::hide_window(shell.hwnd);
+            // 初回表示がこの後ろに来る実装でも格納が勝つよう、少し後に隠し直す。
+            cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let _ = this.update(cx, |this, _cx| {
+                    if this.in_tray {
+                        #[cfg(windows)]
+                        crate::tray::hide_window(this.hwnd);
+                    }
+                });
+            })
+            .detach();
+        }
+        shell
     }
 
     /// 列挙結果が来た後: 最後に開いていたデバイスへ自動で入る / 抜けたらホームへ。
@@ -775,6 +804,62 @@ impl Shell {
             .detach();
         }
         cx.notify();
+    }
+
+    /// トレイアイコンを出し、イベント受け取りループを張る。
+    fn start_tray(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        let hwnd = self.hwnd;
+        #[cfg(not(windows))]
+        let hwnd = 0;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<crate::tray::TrayEvent>();
+        if let Some(tray) = crate::tray::start(hwnd, tx) {
+            self.tray = Some(tray);
+            cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+                while let Some(ev) = rx.next().await {
+                    let alive = this
+                        .update(cx, |this, cx| this.on_tray_event(ev, cx))
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// prefs の自動起動/トレイ格納に合わせてアイコンの有無を同期する
+    /// (アプリ設定のトグルから呼ぶ)。
+    pub fn sync_tray(&mut self, cx: &mut Context<Self>) {
+        let want = self.prefs.autostart || self.prefs.start_in_tray;
+        if want && self.tray.is_none() {
+            self.start_tray(cx);
+        } else if !want && self.tray.is_some() {
+            // アイコンが消えると窓を出す手段が無くなるので、格納中なら先に戻す。
+            if self.in_tray {
+                self.in_tray = false;
+                #[cfg(windows)]
+                crate::tray::show_window(self.hwnd);
+            }
+            self.tray = None;
+        }
+    }
+
+    fn on_tray_event(&mut self, ev: crate::tray::TrayEvent, cx: &mut Context<Self>) {
+        match ev {
+            crate::tray::TrayEvent::Show => {
+                self.in_tray = false;
+                #[cfg(windows)]
+                crate::tray::show_window(self.hwnd);
+                cx.notify();
+            }
+            crate::tray::TrayEvent::Quit => {
+                // アイコンを消してから終わる (残像アイコンを残さない)。
+                self.tray = None;
+                cx.quit();
+            }
+        }
     }
 
     fn stop_device_preview(&mut self) {

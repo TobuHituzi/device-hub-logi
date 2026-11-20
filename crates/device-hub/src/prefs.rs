@@ -26,6 +26,12 @@ pub struct Prefs {
     pub fw_check: bool,
     /// 更新が見つかったら Windows 通知にも出す (既定 OFF)。
     pub fw_native_notify: bool,
+    /// Windows 起動時に自動起動する (HKCU の Run キー登録)。
+    #[serde(default)]
+    pub autostart: bool,
+    /// 起動時はウィンドウを出さずタスクトレイに格納する。
+    #[serde(default)]
+    pub start_in_tray: bool,
     /// デバイスの別名 (DeviceId → 表示名)。
     pub nicknames: std::collections::BTreeMap<String, String>,
     /// ユーザーが保存した EQ プリセット (USB DAC 共通)。
@@ -157,6 +163,8 @@ impl Default for Prefs {
             idle_throttle: true,
             fw_check: true,
             fw_native_notify: false,
+            autostart: false,
+            start_in_tray: false,
             nicknames: Default::default(),
             eq_presets: vec![],
             livefx: Default::default(),

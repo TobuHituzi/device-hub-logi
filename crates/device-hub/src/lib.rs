@@ -11,6 +11,7 @@
 
 pub mod app;
 pub mod atomic;
+pub mod autostart;
 pub mod audio;
 pub mod cursor;
 pub mod divert;
@@ -28,5 +29,6 @@ pub mod procmon;
 pub use devhub_obs::rawinput;
 pub mod store;
 pub mod theme;
+pub mod tray;
 pub mod ui;
 pub mod wallpaper;
