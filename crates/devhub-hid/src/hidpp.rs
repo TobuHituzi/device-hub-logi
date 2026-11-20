@@ -59,6 +59,8 @@ pub struct Session {
     ch: Arc<Channel>,
     pub slot: u8,
     features: Mutex<Option<BTreeMap<u16, u8>>>,
+    /// 要求 1 往復の占有ロック (request が保持する)。
+    req_lock: Mutex<()>,
 }
 
 impl Session {
@@ -67,11 +69,16 @@ impl Session {
             ch,
             slot,
             features: Mutex::new(None),
+            req_lock: Mutex::new(()),
         }
     }
 
     /// HID++ 要求 1 往復。返り値は応答の params 部分。
     pub fn request(&self, feature_idx: u8, function: u8, params: &[u8]) -> HubResult<Vec<u8>> {
+        // 1 往復の間は占有する。送信と受信の間に別の要求が割り込むと、
+        // 互いの応答を読み捨て合って両方ともタイムアウトしてしまう
+        // (Fロック固定の監視スレッドが同じセッションを共有するため)。
+        let _guard = self.req_lock.lock().unwrap_or_else(|p| p.into_inner());
         let func_byte = (function << 4) | SW_ID;
         // [device][feature][func][params 16B] = 19B。先頭に report ID が付いて 20B。
         let mut body = vec![self.slot, feature_idx, func_byte];
@@ -488,7 +495,7 @@ pub fn probe_slot(ch: &Arc<Channel>, slot: u8) -> Option<ProbedDevice> {
 // ------------------------------------------------------------------ ドライバ
 
 pub struct HidppDriver {
-    session: Session,
+    session: Arc<Session>,
     info: Mutex<DeviceInfo>,
     /// 0x1B04 のコントロール一覧 (open 時に 1 回だけ読む。無ければ空)。
     controls: Vec<ReprogControl>,
@@ -497,6 +504,27 @@ pub struct HidppDriver {
     /// リスナースレッドの停止フラグとハンドル (Drop で止める)。
     listener_stop: Arc<AtomicBool>,
     listener: Option<std::thread::JoinHandle<()>>,
+    /// Fロック固定の共有状態と監視スレッド (Drop で止める)。
+    fn_pin: Arc<FnPin>,
+    watchdog_stop: Arc<AtomicBool>,
+    watchdog: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Fロック固定の共有状態 (apply と監視スレッドが触る)。
+struct FnPin {
+    enabled: AtomicBool,
+    /// 固定する Fn 切替の状態 (true = F キー優先)。
+    target: AtomicBool,
+}
+
+/// 監視スレッドの判断: 固定が有効で現在の状態が固定先と違えば、
+/// 書き戻すべき状態を返す。
+fn pin_action(enabled: bool, target: bool, current: bool) -> Option<bool> {
+    if enabled && current != target {
+        Some(target)
+    } else {
+        None
+    }
 }
 
 /// divert イベントの受信スレッド。要求用のハンドルとは別のハンドルで
@@ -557,10 +585,40 @@ fn divert_listener(
     }
 }
 
+/// Fロック固定の監視スレッド。Fロックキーは divert できず (実機確認
+/// 2026-11-20)、キーを押すと本体内部で Fn 切替 (0x40A3) の状態が
+/// 反転するだけなので、固定が有効な間は状態を周期的に読み、変わって
+/// いたら即座に固定先へ書き戻す。スリープ中は読みが失敗するだけで
+/// 何もしない (起きた後の周期で直る)。
+fn fn_lock_watchdog(session: Arc<Session>, pin: Arc<FnPin>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        // 400ms 周期。停止フラグは細かく見て Drop の join を速くする。
+        for _ in 0..8 {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !pin.enabled.load(Ordering::Relaxed) {
+            continue;
+        }
+        let target = pin.target.load(Ordering::Relaxed);
+        if let Ok(current) = session.fn_swap() {
+            if pin_action(true, target, current).is_some() {
+                let _ = session.set_fn_swap(target);
+            }
+        }
+    }
+}
+
 impl Drop for HidppDriver {
     fn drop(&mut self) {
         self.listener_stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.listener.take() {
+            let _ = h.join();
+        }
+        self.watchdog_stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.watchdog.take() {
             let _ = h.join();
         }
     }
@@ -574,7 +632,7 @@ pub fn open(
 ) -> HubResult<HidppDriver> {
     // HID++ long レポートは report ID 込みで 20B (他のドライバの 65B と同じ数え方)。
     let ch = Arc::new(Channel::open(dev, 20, 20));
-    let session = Session::new(ch, slot);
+    let session = Arc::new(Session::new(ch, slot));
     let mut drv = HidppDriver {
         session,
         info: Mutex::new(info),
@@ -582,6 +640,12 @@ pub fn open(
         events: Arc::new(Mutex::new(VecDeque::new())),
         listener_stop: Arc::new(AtomicBool::new(false)),
         listener: None,
+        fn_pin: Arc::new(FnPin {
+            enabled: AtomicBool::new(false),
+            target: AtomicBool::new(false),
+        }),
+        watchdog_stop: Arc::new(AtomicBool::new(false)),
+        watchdog: None,
     };
     // 名札を実機情報で埋め直す (取れなければ scan 時点のまま)。
     if let Ok((name, kind)) = drv.session.device_name_kind() {
@@ -633,6 +697,16 @@ pub fn open(
                 }
             }
         }
+    }
+    // Fロック固定の監視スレッド (キーボード + Fn 切替がある場合だけ)。
+    // 固定が無効な間は周期が空回りするだけで、デバイスには触らない。
+    if kind == DeviceKind::Keyboard && drv.session.fn_feature().is_some() {
+        let session = drv.session.clone();
+        let pin = drv.fn_pin.clone();
+        let stop = drv.watchdog_stop.clone();
+        drv.watchdog = Some(std::thread::spawn(move || {
+            fn_lock_watchdog(session, pin, stop)
+        }));
     }
     Ok(drv)
 }
@@ -696,6 +770,16 @@ impl DeviceDriver for HidppDriver {
             let mut s = SettingSpec::toggle("fn_swap", section::KEYBOARD, "Fnキー切替");
             s.help = Some("ON で F1〜F12 を Fn なしで使います (メディアキーは Fn 同時押し)".into());
             caps.settings.push(s);
+            // Fロック固定はキーボード専用 (Fロックキー自体がキーボードのキー)。
+            let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+            if kind == DeviceKind::Keyboard {
+                let mut p = SettingSpec::toggle("fn_lock_pin", section::KEYBOARD, "Fロック固定");
+                p.help = Some(
+                    "ON の間、Fロックキーで Fn 切替が変わっても自動で元に戻します (このアプリが起動している間だけ)"
+                        .into(),
+                );
+                caps.settings.push(p);
+            }
         }
         if self.session.has(F_POINTER_SPEED) {
             caps.settings.push(SettingSpec::slider(
@@ -752,6 +836,10 @@ impl DeviceDriver for HidppDriver {
         let mut settings = BTreeMap::new();
         if let Ok(v) = self.session.fn_swap() {
             settings.insert("fn_swap".to_string(), SettingValue::Bool(v));
+            settings.insert(
+                "fn_lock_pin".to_string(),
+                SettingValue::Bool(self.fn_pin.enabled.load(Ordering::Relaxed)),
+            );
         }
         if let Ok(v) = self.session.pointer_speed() {
             settings.insert("pointer_speed".to_string(), SettingValue::Num(v));
@@ -782,7 +870,26 @@ impl DeviceDriver for HidppDriver {
     fn apply(&self, change: &Change) -> HubResult<()> {
         match change {
             Change::Setting { id, value } => match id.as_str() {
-                "fn_swap" => self.session.set_fn_swap(value.as_bool()),
+                "fn_swap" => {
+                    let on = value.as_bool();
+                    let r = self.session.set_fn_swap(on);
+                    if r.is_ok() {
+                        // アプリから切り替えたら、それが新しい固定先になる。
+                        self.fn_pin.target.store(on, Ordering::Relaxed);
+                    }
+                    r
+                }
+                "fn_lock_pin" => {
+                    let on = value.as_bool();
+                    if on {
+                        // 固定先は有効化した時点のデバイス状態に合わせる。
+                        if let Ok(cur) = self.session.fn_swap() {
+                            self.fn_pin.target.store(cur, Ordering::Relaxed);
+                        }
+                    }
+                    self.fn_pin.enabled.store(on, Ordering::Relaxed);
+                    Ok(())
+                }
                 "pointer_speed" => self.session.set_pointer_speed(value.as_num()),
                 _ => {
                     // reprog_{cid:04x} = ボタン・キーの割り当て変更。
@@ -1025,6 +1132,19 @@ mod tests {
         // カスタム割り当ては divert の有無によらずその値。
         assert_eq!(choice_for_reporting(0x00D4, 0x01, 0x00E5, true), 0x00E5);
         assert_eq!(choice_for_reporting(0x00D4, 0x00, 0x0000, true), 0);
+    }
+
+    #[test]
+    fn pin_action_only_when_enabled_and_different() {
+        // 固定が有効で状態がずれていれば固定先を書き戻す。
+        assert_eq!(pin_action(true, true, false), Some(true));
+        assert_eq!(pin_action(true, false, true), Some(false));
+        // 状態が一致していれば何もしない。
+        assert_eq!(pin_action(true, true, true), None);
+        assert_eq!(pin_action(true, false, false), None);
+        // 固定が無効なら状態がずれていても何もしない。
+        assert_eq!(pin_action(false, true, false), None);
+        assert_eq!(pin_action(false, false, true), None);
     }
 
     #[test]
