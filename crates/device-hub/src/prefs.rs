@@ -38,6 +38,9 @@ pub struct Prefs {
     /// 閉じるボタンで終了せずタスクトレイへ格納する。
     #[serde(default)]
     pub close_to_tray: bool,
+    /// 起動時にデバイスの前回の状態を復元する (既定は ON)。
+    #[serde(default = "default_true")]
+    pub restore_last_state: bool,
     /// デバイスの別名 (DeviceId → 表示名)。
     pub nicknames: std::collections::BTreeMap<String, String>,
     /// ユーザーが保存した EQ プリセット (USB DAC 共通)。
@@ -62,6 +65,10 @@ pub struct Prefs {
     /// 再接続・ポート変更でアドレスが変わってもこれで再解決する。
     #[serde(default)]
     pub usb_pick: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_usb_hub() -> u16 {
@@ -173,6 +180,7 @@ impl Default for Prefs {
             start_in_tray: false,
             minimize_to_tray: false,
             close_to_tray: false,
+            restore_last_state: true,
             nicknames: Default::default(),
             eq_presets: vec![],
             livefx: Default::default(),

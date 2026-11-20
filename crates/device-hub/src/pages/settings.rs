@@ -326,6 +326,21 @@ impl Shell {
                             cx.notify();
                         },
                     ),
+                ))
+                .child(ui::row(
+                    "起動時に前回の状態を復元",
+                    Some("デバイスごとの前回の設定を覚えておき、起動時に自動で戻します"),
+                    ui::toggle(
+                        "restore-last-state",
+                        self.prefs.restore_last_state,
+                        cx,
+                        |this, on, cx| {
+                            this.prefs.restore_last_state = on;
+                            this.prefs.save();
+                            this.hub.restore_last = on;
+                            cx.notify();
+                        },
+                    ),
                 )),
         );
 

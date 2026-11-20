@@ -476,6 +476,7 @@ impl Shell {
         let mut hub = Hub::new(backend, tx);
         hub.fw_enabled = prefs.fw_check;
         hub.fw_native = prefs.fw_native_notify;
+        hub.restore_last = prefs.restore_last_state;
         hub.scan();
 
         // ワーカーからの結果を受け取る (来たときだけ起きる)。

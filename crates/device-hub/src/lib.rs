@@ -18,6 +18,7 @@ pub mod divert;
 pub mod fwstate;
 pub mod glass;
 pub mod keycode;
+pub mod laststate;
 pub mod livefx;
 pub mod motion;
 pub mod overlay;
