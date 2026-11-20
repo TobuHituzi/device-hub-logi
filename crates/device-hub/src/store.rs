@@ -785,11 +785,26 @@ impl Hub {
             Msg::Applied { id, err } => {
                 let s = self.sessions.get_mut(&id)?;
                 s.pending = s.pending.saturating_sub(1);
-                s.pending_changes.pop_front();
+                let done = s.pending_changes.pop_front();
                 if let Some(e) = err {
                     // 実機の値へ戻す。
                     send_read(s);
                     return Some((format!("書き込みに失敗: {e}"), true));
+                }
+                // 割り当て (reprog_*) の成功もトーストで知らせる (失敗時は上の
+                // トーストが出るが、成功はヘッダの同期ドットだけだった)。
+                // 直後に同じ設定の変更が控えている場合は、間引かれた中間値の
+                // 確定通知なので出さない (最終値の Applied で 1 回だけ出る)。
+                if let Some((_, Change::Setting { id: sid, value })) = &done {
+                    let superseded = s.pending_changes.iter().any(|(_, c)| {
+                        matches!(c, Change::Setting { id: next, .. } if next == sid)
+                    });
+                    if sid.starts_with("reprog_") && !superseded {
+                        return Some((
+                            assignment_applied_message(s.caps.as_ref(), sid, value.as_choice()),
+                            false,
+                        ));
+                    }
                 }
                 None
             }
@@ -981,6 +996,26 @@ fn send_read(s: &mut Session) {
     let _ = s.tx.send(Job::Read {
         gen: s.read_seq,
     });
+}
+
+/// 割り当て適用トーストの文面。caps の表示名から「検索キー → 再生/一時停止」の
+/// 形を作る。表示名や選択肢が引けない場合は、引けた範囲・汎用文面に倒す。
+fn assignment_applied_message(caps: Option<&Capabilities>, sid: &str, choice: i64) -> String {
+    let spec = caps
+        .into_iter()
+        .flat_map(|c| c.settings.iter())
+        .find(|sp| sp.id == sid);
+    match spec {
+        Some(spec) => {
+            if let SettingKind::Choice { options } = &spec.kind {
+                if let Some(opt) = options.iter().find(|o| o.value == choice) {
+                    return format!("割り当てを適用しました: {} → {}", spec.label, opt.label);
+                }
+            }
+            format!("割り当てを適用しました: {}", spec.label)
+        }
+        None => "割り当てを適用しました".to_string(),
+    }
 }
 
 fn send_open(s: &mut Session) {
@@ -1717,6 +1752,47 @@ mod worker_queue_tests {
                 Job::Apply(Change::ActiveStage(3)),
             ]
         ));
+    }
+
+    #[test]
+    fn assignment_message_uses_caps_labels() {
+        let caps = Capabilities {
+            settings: vec![SettingSpec::choice(
+                "reprog_00d4",
+                section::KEYBOARD,
+                "検索キー",
+                vec![
+                    ChoiceOpt::new(0, "既定"),
+                    ChoiceOpt::new(-1, "無効"),
+                    ChoiceOpt::new(0x00B3, "再生/一時停止"),
+                ],
+            )],
+            actions: vec![],
+            profiles: None,
+            mouse: None,
+            keyboard: None,
+            lighting: vec![],
+            battery: false,
+            peq: None,
+            firmware_feed: None,
+        };
+        assert_eq!(
+            assignment_applied_message(Some(&caps), "reprog_00d4", 0x00B3),
+            "割り当てを適用しました: 検索キー → 再生/一時停止"
+        );
+        assert_eq!(
+            assignment_applied_message(Some(&caps), "reprog_00d4", 0),
+            "割り当てを適用しました: 検索キー → 既定"
+        );
+        // 選択肢に無い値・caps 無しは引けた範囲/汎用文面に倒す。
+        assert_eq!(
+            assignment_applied_message(Some(&caps), "reprog_00d4", 0x9999),
+            "割り当てを適用しました: 検索キー"
+        );
+        assert_eq!(
+            assignment_applied_message(None, "reprog_00d4", 0),
+            "割り当てを適用しました"
+        );
     }
 
     #[test]
