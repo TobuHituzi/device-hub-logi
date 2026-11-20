@@ -205,6 +205,9 @@ pub struct Session {
     pub read_notify: bool,
     /// 前回の状態の復元をこのセッションで実施済みか (起動ごとに 1 回だけ)。
     pub restored: bool,
+    /// スリープ復帰で開き直した直後の読み込みか。復帰時の復元は揮発性・
+    /// アプリ側の項目だけに絞るための印 (消費したら下ろす)。
+    pub wake_restore: bool,
     /// 実測の input report レート。Raw Input で計測、UI が定期的に取得。
     /// 平均 Hz・区間レート・ピーク・間隔統計・移動量上限を含む (docs/POLLING_RATE.md)。
     pub poll: Option<rawinput::PollStats>,
@@ -366,6 +369,7 @@ impl Hub {
                 low_battery_warned: false,
                 read_notify: notify,
                 restored: false,
+                wake_restore: false,
                 switching_profile: false,
                 switch_failed: false,
                 submit_seq: 0,
@@ -717,6 +721,7 @@ impl Hub {
                         // 速度など) はデバイス側で既定に戻っているので、
                         // 続く状態読み込みで前回状態の復元をもう一度行う。
                         s.restored = false;
+                        s.wake_restore = true;
                     }
                     if let Some(d) = self.devices.iter_mut().find(|d| d.id == id) {
                         d.asleep = info.asleep;
@@ -824,6 +829,15 @@ impl Hub {
                             }
                         }
                         crate::laststate::save(&s.info.model, &st);
+                    }
+                    if s.wake_restore {
+                        s.wake_restore = false;
+                        // 復帰時の復元は、スリープで失われる項目だけに絞る。
+                        // ボタン割り当てはデバイスに永続化されていて書き
+                        // 直す必要がなく、読み違いを書き戻す事故も防げる。
+                        restore.retain(|c| {
+                            matches!(c, Change::Setting { id, .. } if id == "pointer_speed" || id == "fn_lock_pin")
+                        });
                     }
                     if s.read_notify {
                         s.read_notify = false;
@@ -1136,6 +1150,9 @@ fn worker(
     // HID++ 機器のスリープ状態 (バッテリー確認で追う)。寝入り/復帰の
     // 遷移検知用で、他ドライバでは使わない。
     let mut asleep: Option<bool> = None;
+    // 応答なしが何回続いたか。1 回の取りこぼしでは寝入りと断定しない
+    // (誤った復帰扱いで開き直し＋復元が回り続けるのを防ぐ)。
+    let mut fail_streak: u32 = 0;
     let send = |m: Msg| out.unbounded_send(m).is_ok();
     loop {
         let first = if travel || live_lit {
@@ -1334,10 +1351,15 @@ fn worker(
                     let polled = driver.as_ref().map(|d| d.info());
                     match polled {
                         Some(info) if info.driver == DriverKind::Hidpp => {
-                            let was = asleep;
-                            asleep = Some(info.asleep);
                             if info.asleep {
-                                if was != Some(true) {
+                                // 応答なし 1 回だけでは寝入りと断定しない。
+                                // レシーバーの混雑で取りこぼしても、起きて
+                                // いる機器を「復帰した」と誤認して開き直し＋
+                                // 復元を繰り返さないため、2 回連続で初めて
+                                // 寝入りにする。
+                                fail_streak += 1;
+                                if fail_streak >= 2 && asleep != Some(true) {
+                                    asleep = Some(true);
                                     send(Msg::Info {
                                         id: id.clone(),
                                         info: Box::new(info),
@@ -1346,6 +1368,9 @@ fn worker(
                                     true
                                 }
                             } else {
+                                fail_streak = 0;
+                                let was = asleep;
+                                asleep = Some(false);
                                 let mut ok = true;
                                 if was == Some(true) {
                                     if let Ok(d2) = backend.driver(&id) {

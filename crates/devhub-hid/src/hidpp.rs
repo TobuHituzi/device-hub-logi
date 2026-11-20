@@ -343,11 +343,39 @@ impl Session {
     /// 引数はインデックスではなく CID (実機確認 2026-11-19: インデックス形式は
     /// エラーになる)。応答は [CID(2B)][フラグ][割り当て先(2B)]。
     pub fn control_reporting(&self, cid: u16) -> HubResult<(u8, u16)> {
-        let r = self.call(F_REPROG_CONTROLS_V4, 2, &cid.to_be_bytes())?;
-        if r.len() < 5 {
-            return Err(HubError::Protocol("割り当て報告の応答が短い".into()));
+        // 応答の先頭には対象 CID がエコーされる。要求との照合はフィーチャー
+        // 番号と function までしか行わないため、応答が遅れて次の要求に
+        // 紛れ込むと、別コントロールの割り当てを読み違えてしまう (復帰
+        // 直後に起きやすい)。エコーが合わない応答は捨てて聞き直す。
+        for _ in 0..3 {
+            let r = self.call(F_REPROG_CONTROLS_V4, 2, &cid.to_be_bytes())?;
+            if r.len() < 5 {
+                return Err(HubError::Protocol("割り当て報告の応答が短い".into()));
+            }
+            if u16::from_be_bytes([r[0], r[1]]) == cid {
+                return Ok((r[2], u16::from_be_bytes([r[3], r[4]])));
+            }
         }
-        Ok((r[2], u16::from_be_bytes([r[3], r[4]])))
+        Err(HubError::Protocol(
+            "割り当て報告の CID が一致しない".into(),
+        ))
+    }
+
+    /// fn3 書き込みの前に現在のフラグを読む (タスクだけを差し替えるため)。
+    /// 読み取りと同じく、CID エコーが合わない応答は読み直す。
+    fn current_flags(&self, cid: u16) -> HubResult<u8> {
+        for _ in 0..3 {
+            let r = self.call_retry(F_REPROG_CONTROLS_V4, 2, &cid.to_be_bytes())?;
+            if r.len() < 5 {
+                return Err(HubError::Protocol("割り当て報告の応答が短い".into()));
+            }
+            if u16::from_be_bytes([r[0], r[1]]) == cid {
+                return Ok(r[2]);
+            }
+        }
+        Err(HubError::Protocol(
+            "割り当て報告の CID が一致しない".into(),
+        ))
     }
 
     /// REPROG CONTROLS V4: 割り当て報告を書き込む (fn3)。
@@ -364,11 +392,8 @@ impl Session {
     /// フラグ読み (fn2) も書き込み (fn3) も call_retry で行い、
     /// 一時的な無応答では失敗しないようにする。
     pub fn set_control_task(&self, cid: u16, tid: u16) -> HubResult<()> {
-        let r = self.call_retry(F_REPROG_CONTROLS_V4, 2, &cid.to_be_bytes())?;
-        if r.len() < 5 {
-            return Err(HubError::Protocol("割り当て報告の応答が短い".into()));
-        }
-        self.set_control_reporting(cid, r[2], tid)
+        let flags = self.current_flags(cid)?;
+        self.set_control_reporting(cid, flags, tid)
     }
 
     /// 割り当て先と divert (転送) をまとめて書き込む (fn2 読み替え書き)。
@@ -377,11 +402,8 @@ impl Session {
     /// (実機確認 2026-11-20、K860 の検索キー)。マウスのボタン同士の
     /// 割り当てはファーム側で置換されるため divert は不要。
     pub fn set_control_task_and_divert(&self, cid: u16, tid: u16, divert: bool) -> HubResult<()> {
-        let r = self.call_retry(F_REPROG_CONTROLS_V4, 2, &cid.to_be_bytes())?;
-        if r.len() < 5 {
-            return Err(HubError::Protocol("割り当て報告の応答が短い".into()));
-        }
-        self.set_control_reporting(cid, divert_flags(r[2], divert), tid)
+        let flags = self.current_flags(cid)?;
+        self.set_control_reporting(cid, divert_flags(flags, divert), tid)
     }
 }
 
@@ -1080,6 +1102,17 @@ mod tests {
             &last[..9],
             &[0x11, 4, 5, 0x30 | SW_ID, 0x00, 0x53, 0x01, 0x00, 0x56]
         );
+    }
+
+    #[test]
+    fn control_reporting_skips_mismatched_cid_echo() {
+        let (s, ch) = mock_session_reprog(4);
+        // 1 回目: 遅れて届いた別コントロール (0x0050) の応答。エコーが
+        // 合わないので捨てて聞き直す。
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x50, 0x01, 0x00, 0x50]));
+        // 2 回目: 対象 (0x0053) の正規の応答。
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x01, 0x00, 0x56]));
+        assert_eq!(s.control_reporting(0x0053).unwrap(), (1, 0x0056));
     }
 
     #[test]
