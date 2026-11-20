@@ -70,6 +70,12 @@ pub enum Msg {
         id: DeviceId,
         battery: Battery,
     },
+    /// ワーカーが検知した info の変化 (スリープ入り/復帰など)。
+    /// バックエンド発の `HubEvent::Info` と同じ処理をする。
+    Info {
+        id: DeviceId,
+        info: Box<DeviceInfo>,
+    },
     Travel {
         id: DeviceId,
         depths: Vec<f32>,
@@ -193,6 +199,8 @@ pub struct Session {
     pub low_battery_warned: bool,
     /// ユーザー起点の読み込み — 完了したらトーストを出す (裏の prefetch では出さない)。
     pub read_notify: bool,
+    /// 前回の状態の復元をこのセッションで実施済みか (起動ごとに 1 回だけ)。
+    pub restored: bool,
     /// 実測の input report レート。Raw Input で計測、UI が定期的に取得。
     /// 平均 Hz・区間レート・ピーク・間隔統計・移動量上限を含む (docs/POLLING_RATE.md)。
     pub poll: Option<rawinput::PollStats>,
@@ -222,6 +230,8 @@ pub struct Hub {
     pub fw_enabled: bool,
     /// Windows 通知にも出すか (prefs)。
     pub fw_native: bool,
+    /// 起動時に前回の状態を復元するか (prefs)。
+    pub restore_last: bool,
     /// 「今すぐ確認」で飛ばしたチェック — 結果を必ずトーストで報告する。
     fw_pending: HashSet<DeviceId>,
     out: UnboundedSender<Msg>,
@@ -258,6 +268,7 @@ impl Hub {
             fw: crate::fwstate::FwState::load(),
             fw_enabled: true,
             fw_native: false,
+            restore_last: false,
             fw_pending: HashSet::new(),
             out,
             scanning: Arc::new(AtomicBool::new(false)),
@@ -350,6 +361,7 @@ impl Hub {
                 progress: None,
                 low_battery_warned: false,
                 read_notify: notify,
+                restored: false,
                 switching_profile: false,
                 switch_failed: false,
                 submit_seq: 0,
@@ -590,6 +602,42 @@ impl Hub {
     }
 
     /// ワーカーからの結果を取り込む。戻り値: トーストに出す (文, エラーか)。
+    /// ドライバが掴んだ休眠/バッテリーの変化をセッションと一覧へ反映する
+    /// (バックエンド発の `HubEvent::Info` と、ワーカー発の `Msg::Info` の共通処理)。
+    fn on_info(&mut self, id: &DeviceId, info: &DeviceInfo) {
+        let mut woke = false;
+        // EID 検出などで機種 (name/model) が確定・変更された → caps も変わる
+        // ので Job::Open で info+caps を取り直す。
+        let mut renamed = false;
+        if let Some(s) = self.sessions.get_mut(id) {
+            // 休眠→覚醒の遷移: 寝ている間に読まれた空の状態を読み直す。
+            woke = s.info.asleep && !info.asleep;
+            renamed = s.info.model != info.model || s.info.name != info.name;
+            s.info.asleep = info.asleep;
+            if info.battery.is_some() {
+                s.info.battery = info.battery;
+            }
+            if renamed {
+                s.info.name = info.name.clone();
+                s.info.model = info.model.clone();
+                let _ = s.tx.send(Job::Open);
+            }
+        }
+        if let Some(d) = self.devices.iter_mut().find(|d| d.id == *id) {
+            d.asleep = info.asleep;
+            if renamed {
+                d.name = info.name.clone();
+                d.model = info.model.clone();
+            }
+            if info.battery.is_some() {
+                d.battery = info.battery;
+            }
+        }
+        if woke {
+            self.reload_inner(id, false);
+        }
+    }
+
     pub fn handle(&mut self, msg: Msg) -> Option<(String, bool)> {
         match msg {
             Msg::Scanned { gen, .. } if gen != self.scan_gen => {
@@ -720,6 +768,8 @@ impl Hub {
                 None
             }
             Msg::State { id, gen, state } => {
+                let mut restore: Vec<Change> = Vec::new();
+                let mut toast = None;
                 if let Some(s) = self.sessions.get_mut(&id) {
                     // この読み込みの発行より後に投入した未確定の変更を重ねる — 古い
                     // 読み出しで楽観的な変更を巻き戻さない (それらはまだ実行中)。
@@ -731,14 +781,35 @@ impl Hub {
                             apply_local(&mut st, c);
                         }
                     }
-                    s.state = Some(st);
+                    s.state = Some(st.clone());
                     s.status = Status::Ready;
+                    if self.restore_last {
+                        // 前回の状態として保存する (読みが欠けても項目を落とさ
+                        // ないマージ保存)。復元はセッションごとに最初の起きて
+                        // いる読み込みで 1 回だけ、保存済みとの差分を適用する
+                        // (寝ている間の部分的な読みでは書き込みが失敗するだけ
+                        // なので、復帰後の読み込みまで持ち越す)。
+                        crate::laststate::save(&s.info.model, &st);
+                        if !s.restored && !s.info.asleep {
+                            s.restored = true;
+                            if let (Some(caps), Some(saved)) =
+                                (&s.caps, crate::laststate::load(&s.info.model))
+                            {
+                                if state_compatible(caps, &saved).is_ok() {
+                                    restore = diff_changes(caps, &st, &saved);
+                                }
+                            }
+                        }
+                    }
                     if s.read_notify {
                         s.read_notify = false;
-                        return Some((format!("{} の設定を読み込みました", s.info.name), false));
+                        toast = Some((format!("{} の設定を読み込みました", s.info.name), false));
                     }
                 }
-                None
+                for c in restore {
+                    self.apply(&id, c);
+                }
+                toast
             }
             Msg::ReadFailed { id, err } => {
                 if let Some(s) = self.sessions.get_mut(&id) {
@@ -791,6 +862,12 @@ impl Hub {
                     send_read(s);
                     return Some((format!("書き込みに失敗: {e}"), true));
                 }
+                // 成功した状態は前回の状態として保存しておく (起動時復元の元)。
+                if self.restore_last {
+                    if let Some(st) = &s.state {
+                        crate::laststate::save(&s.info.model, st);
+                    }
+                }
                 // 割り当て (reprog_*) の成功もトーストで知らせる (失敗時は上の
                 // トーストが出るが、成功はヘッダの同期ドットだけだった)。
                 // 直後に同じ設定の変更が控えている場合は、間引かれた中間値の
@@ -838,6 +915,10 @@ impl Hub {
                     }
                     Err(e) => Some((format!("{label}: {e}"), true)),
                 }
+            }
+            Msg::Info { id, info } => {
+                self.on_info(&id, &info);
+                None
             }
             Msg::Battery { id, battery } => {
                 let mut warn = None;
@@ -936,40 +1017,7 @@ impl Hub {
                             d.battery = Some(b);
                         }
                     }
-                    HubEvent::Info(id, info) => {
-                        // ドライバが掴んだ休眠/バッテリーの変化をセッションと一覧へ。
-                        let mut woke = false;
-                        // EID 検出などで機種 (name/model) が確定・変更された → caps も変わる
-                        // ので Job::Open で info+caps を取り直す。
-                        let mut renamed = false;
-                        if let Some(s) = self.sessions.get_mut(&id) {
-                            // 休眠→覚醒の遷移: 寝ている間に読まれた空の状態を読み直す。
-                            woke = s.info.asleep && !info.asleep;
-                            renamed = s.info.model != info.model || s.info.name != info.name;
-                            s.info.asleep = info.asleep;
-                            if info.battery.is_some() {
-                                s.info.battery = info.battery;
-                            }
-                            if renamed {
-                                s.info.name = info.name.clone();
-                                s.info.model = info.model.clone();
-                                let _ = s.tx.send(Job::Open);
-                            }
-                        }
-                        if let Some(d) = self.devices.iter_mut().find(|d| d.id == id) {
-                            d.asleep = info.asleep;
-                            if renamed {
-                                d.name = info.name.clone();
-                                d.model = info.model.clone();
-                            }
-                            if info.battery.is_some() {
-                                d.battery = info.battery;
-                            }
-                        }
-                        if woke {
-                            self.reload_inner(&id, false);
-                        }
-                    }
+                    HubEvent::Info(id, info) => self.on_info(&id, &info),
                     HubEvent::Progress {
                         id,
                         label,
@@ -1061,6 +1109,9 @@ fn worker(
     // divert の割り当て表 (割り当て元 CID → 割り当て先 CID)。カスタム
     // 割り当てがある間は短い周期で起きてイベントを拾い、実行する。
     let mut divert_map: HashMap<u16, u16> = HashMap::new();
+    // HID++ 機器のスリープ状態 (バッテリー確認で追う)。寝入り/復帰の
+    // 遷移検知用で、他ドライバでは使わない。
+    let mut asleep: Option<bool> = None;
     let send = |m: Msg| out.unbounded_send(m).is_ok();
     loop {
         let first = if travel || live_lit {
@@ -1112,6 +1163,9 @@ fn worker(
                 Job::Open => match backend.driver(&id) {
                     Ok(d) => {
                         let info = d.info();
+                        if info.driver == DriverKind::Hidpp {
+                            asleep = Some(info.asleep);
+                        }
                         let caps = d.caps();
                         vidpid = Some((info.vid, info.pid));
                         driver = Some(d);
@@ -1246,13 +1300,62 @@ fn worker(
                         result,
                     })
                 }
-                Job::Battery => match driver.as_ref().map(|d| d.battery()) {
-                    Some(Ok(b)) => send(Msg::Battery {
-                        id: id.clone(),
-                        battery: b,
-                    }),
-                    _ => true,
-                },
+                Job::Battery => {
+                    // HID++ (無線) は info() がバッテリー読みを兼ね、応答可否で
+                    // asleep が分かる。寝入りはストアへ知らせ、復帰したら caps
+                    // を取り直すために開き直す (寝ている間に開いたセッションは
+                    // controls が空のまま固定され、状態の読み直しだけでは
+                    // 割り当てが戻らないため)。他ドライバは従来どおり。
+                    let polled = driver.as_ref().map(|d| d.info());
+                    match polled {
+                        Some(info) if info.driver == DriverKind::Hidpp => {
+                            let was = asleep;
+                            asleep = Some(info.asleep);
+                            if info.asleep {
+                                if was != Some(true) {
+                                    send(Msg::Info {
+                                        id: id.clone(),
+                                        info: Box::new(info),
+                                    })
+                                } else {
+                                    true
+                                }
+                            } else {
+                                let mut ok = true;
+                                if was == Some(true) {
+                                    if let Ok(d2) = backend.driver(&id) {
+                                        let info2 = d2.info();
+                                        let caps2 = d2.caps();
+                                        vidpid = Some((info2.vid, info2.pid));
+                                        driver = Some(d2);
+                                        asleep = Some(info2.asleep);
+                                        ok = send(Msg::Opened {
+                                            id: id.clone(),
+                                            info: info2,
+                                            caps: Box::new(caps2),
+                                        });
+                                    }
+                                }
+                                if ok {
+                                    if let Some(b) = info.battery {
+                                        ok = send(Msg::Battery {
+                                            id: id.clone(),
+                                            battery: b,
+                                        });
+                                    }
+                                }
+                                ok
+                            }
+                        }
+                        _ => match driver.as_ref().map(|d| d.battery()) {
+                            Some(Ok(b)) => send(Msg::Battery {
+                                id: id.clone(),
+                                battery: b,
+                            }),
+                            _ => true,
+                        },
+                    }
+                }
                 Job::PollRate => {
                     // Raw Input の到達レート (プロセス内計測 — ドライバ不要)。
                     send(Msg::PollRate {
