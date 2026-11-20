@@ -548,6 +548,8 @@ impl Shell {
                         }
                         // ライブライティング (タブ/デバイスを離れても・最小化中も動かす)。
                         this.fx_tick(cx);
+                        // 最小化→トレイ格納の検知。
+                        this.tray_tick();
                         // ライティング画面表示中だけ点灯色ポーリングを回す
                         // (公式 HUB と同じく [5,3] readback の実機そのまま表示)。
                         let lit_id = if this.tab == Tab::Lighting {
@@ -607,6 +609,26 @@ impl Shell {
             }
         })
         .detach();
+
+        // 閉じるボタンのトレイ格納: 設定 ON の間は閉じずに窓を隠す
+        // (アプリの終了はトレイアイコンのメニューから)。
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let mut to_tray = false;
+            let _ = weak.update(cx, |this, _cx| {
+                to_tray = this.prefs.close_to_tray && this.tray.is_some();
+                if to_tray {
+                    this.in_tray = true;
+                }
+            });
+            if to_tray {
+                #[cfg(windows)]
+                crate::tray::hide_window(window_hwnd(window));
+                false
+            } else {
+                true
+            }
+        });
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -696,7 +718,7 @@ impl Shell {
             poll_meas_result: None,
         };
         // トレイ格納で起動する場合は、アイコンを出してから窓を隠す。
-        if shell.prefs.autostart || shell.prefs.start_in_tray {
+        if shell.tray_wanted() {
             shell.start_tray(cx);
         }
         if shell.prefs.start_in_tray && shell.tray.is_some() {
@@ -829,10 +851,18 @@ impl Shell {
         }
     }
 
+    /// トレイアイコンが要る設定が 1 つでも ON か。
+    fn tray_wanted(&self) -> bool {
+        self.prefs.autostart
+            || self.prefs.start_in_tray
+            || self.prefs.minimize_to_tray
+            || self.prefs.close_to_tray
+    }
+
     /// prefs の自動起動/トレイ格納に合わせてアイコンの有無を同期する
     /// (アプリ設定のトグルから呼ぶ)。
     pub fn sync_tray(&mut self, cx: &mut Context<Self>) {
-        let want = self.prefs.autostart || self.prefs.start_in_tray;
+        let want = self.tray_wanted();
         if want && self.tray.is_none() {
             self.start_tray(cx);
         } else if !want && self.tray.is_some() {
@@ -2151,6 +2181,28 @@ impl Shell {
 
     #[cfg(not(windows))]
     fn mem_tick(&mut self) {}
+
+    /// 最小化→トレイ格納の検知 (33ms ティックから呼ぶ)。
+    /// 設定 ON でトレイアイコンが出ている間だけ、最小化を検知して窓を隠す。
+    #[cfg(windows)]
+    fn tray_tick(&mut self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+        if self.in_tray
+            || !self.prefs.minimize_to_tray
+            || self.tray.is_none()
+            || self.hwnd == 0
+        {
+            return;
+        }
+        if unsafe { IsIconic(HWND(self.hwnd as _)).as_bool() } {
+            crate::tray::hide_window(self.hwnd);
+            self.in_tray = true;
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn tray_tick(&mut self) {}
 
     fn usb_resolve_target(&mut self) -> bool {
         if self.prefs.usb_pick.is_empty() { return true; }

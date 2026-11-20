@@ -32,6 +32,12 @@ pub struct Prefs {
     /// 起動時はウィンドウを出さずタスクトレイに格納する。
     #[serde(default)]
     pub start_in_tray: bool,
+    /// 最小化したときにタスクトレイへ格納する (タスクバーに出さない)。
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    /// 閉じるボタンで終了せずタスクトレイへ格納する。
+    #[serde(default)]
+    pub close_to_tray: bool,
     /// デバイスの別名 (DeviceId → 表示名)。
     pub nicknames: std::collections::BTreeMap<String, String>,
     /// ユーザーが保存した EQ プリセット (USB DAC 共通)。
@@ -165,6 +171,8 @@ impl Default for Prefs {
             fw_native_notify: false,
             autostart: false,
             start_in_tray: false,
+            minimize_to_tray: false,
+            close_to_tray: false,
             nicknames: Default::default(),
             eq_presets: vec![],
             livefx: Default::default(),

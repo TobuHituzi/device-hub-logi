@@ -296,6 +296,36 @@ impl Shell {
                             cx.notify();
                         },
                     ),
+                ))
+                .child(ui::row(
+                    "最小化でタスクトレイに格納",
+                    Some("最小化したときにタスクバーではなくトレイへ入れます"),
+                    ui::toggle(
+                        "minimize-to-tray",
+                        self.prefs.minimize_to_tray,
+                        cx,
+                        |this, on, cx| {
+                            this.prefs.minimize_to_tray = on;
+                            this.prefs.save();
+                            this.sync_tray(cx);
+                            cx.notify();
+                        },
+                    ),
+                ))
+                .child(ui::row(
+                    "閉じるボタンでタスクトレイに格納",
+                    Some("× を押しても終了せずトレイへ入れます (終了はトレイのメニューから)"),
+                    ui::toggle(
+                        "close-to-tray",
+                        self.prefs.close_to_tray,
+                        cx,
+                        |this, on, cx| {
+                            this.prefs.close_to_tray = on;
+                            this.prefs.save();
+                            this.sync_tray(cx);
+                            cx.notify();
+                        },
+                    ),
                 )),
         );
 
