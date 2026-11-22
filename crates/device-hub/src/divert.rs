@@ -8,7 +8,8 @@
 //!
 //! 対応する割り当て先は、キーとして送れるものに限る (メディア/音量/
 //! 検索/電卓/メニュー/キャプチャ、Win+D・Win+Tab・Alt+Tab の組合せ、
-//! 画面ロック、マウスボタン)。接続先切替や Fn 切替のようなデバイス側
+//! 画面ロック、マウスボタン、マウスボタンへのキー割り当て = 疑似タスク
+//! ID `0x8000 | VK`)。接続先切替や Fn 切替のようなデバイス側
 //! 動作は対象外で、押しても何もしない。
 
 use devhub_core::model::{DeviceState, SettingValue};
@@ -72,6 +73,16 @@ mod imp {
     }
 
     fn action_for(tid: u16) -> Option<Act> {
+        // マウスボタンへのキー割り当て (疑似タスク ID: 0x8000 | VK コード)。
+        // 矢印・編集キー系は拡張キーとして送る。
+        if (0x8000..0x8100).contains(&tid) {
+            let vk = tid & 0x00FF;
+            let ext = matches!(
+                vk,
+                0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x28 | 0x2D | 0x2E
+            );
+            return Some(Act::Vk(vk, ext));
+        }
         Some(match tid {
             // メディア・音量 (拡張キーとして送る)。
             0x00E4 => Act::Vk(0xB1, true),  // 前の曲: MEDIA_PREV_TRACK

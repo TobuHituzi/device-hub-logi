@@ -27,7 +27,7 @@
 
 use devhub_core::backend::*;
 use devhub_core::model::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -521,6 +521,11 @@ pub struct HidppDriver {
     info: Mutex<DeviceInfo>,
     /// 0x1B04 のコントロール一覧 (open 時に 1 回だけ読む。無ければ空)。
     controls: Vec<ReprogControl>,
+    /// マウスボタンへのキー割り当て (割り当て元 CID → 疑似タスク ID)。
+    /// 割り当てたキーはファーム側に残らない情報なのでドライバが保持し、
+    /// read() でファームの報告 (割り当て先 = 自分自身 + divert) と
+    /// 突き合わせて返す。
+    key_assign: Mutex<HashMap<u16, i64>>,
     /// divert イベントの受信キュー (リスナースレッドが詰める)。
     events: Arc<Mutex<VecDeque<DivertEvent>>>,
     /// リスナースレッドの停止フラグとハンドル (Drop で止める)。
@@ -659,6 +664,7 @@ pub fn open(
         session,
         info: Mutex::new(info),
         controls: Vec::new(),
+        key_assign: Mutex::new(HashMap::new()),
         events: Arc::new(Mutex::new(VecDeque::new())),
         listener_stop: Arc::new(AtomicBool::new(false)),
         listener: None,
@@ -703,11 +709,12 @@ pub fn open(
         }
         drv.controls = controls;
     }
-    // キーボードは divert イベントのリスナーを張る (割り当て先の動作は
-    // ホスト側が実行する)。リスナー用ハンドルが無い/フィーチャーが
-    // 無い場合はイベントが届かないだけで、他の機能は従来どおり。
+    // divert イベントのリスナーを張る (割り当て先の動作はホスト側が
+    // 実行する)。キーボードの特殊キーと、マウスボタンのキー割り当てが
+    // 対象。リスナー用ハンドルが無い/フィーチャーが無い場合はイベントが
+    // 届かないだけで、他の機能は従来どおり。
     let kind = drv.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
-    if kind == DeviceKind::Keyboard && !drv.controls.is_empty() {
+    if !drv.controls.is_empty() {
         if let Some(ldev) = listener_dev {
             if let Ok(map) = drv.session.feature_map() {
                 if let Some(&idx) = map.get(&F_REPROG_CONTROLS_V4) {
@@ -731,6 +738,72 @@ pub fn open(
         }));
     }
     Ok(drv)
+}
+
+/// マウスボタンへのキーボードキー割り当てに使う疑似タスク ID。
+/// 実在の CID と衝突しない 0x8000 番台に Windows の VK コードを埋め込む。
+/// ファームへは書かず、割り当て先を自分自身にして divert を立て、押下を
+/// ホスト側 (device-hub の divert 実行) がキー入力として送る
+/// (キーボード特殊キーのカスタム割り当てと同じ方式)。
+pub const KEY_TASK_BASE: u16 = 0x8000;
+
+/// VK コード → キー割り当ての選択肢の値 (疑似タスク ID)。
+fn key_task_choice(vk: u16) -> i64 {
+    (KEY_TASK_BASE | vk) as i64
+}
+
+/// 選択肢の値がキー割り当て (疑似タスク ID) か。
+fn is_key_task(choice: i64) -> bool {
+    (KEY_TASK_BASE as i64..KEY_TASK_BASE as i64 + 0x100).contains(&choice)
+}
+
+/// キー割り当ての選択肢一覧 (英字・数字・Space 等・矢印・F1-F12)。
+fn key_choices() -> Vec<ChoiceOpt> {
+    let mut out = Vec::new();
+    for vk in 0x41u16..=0x5A {
+        // A-Z
+        out.push(ChoiceOpt::new(
+            key_task_choice(vk),
+            format!("キー: {}", (vk as u8) as char),
+        ));
+    }
+    for vk in 0x30u16..=0x39 {
+        // 0-9
+        out.push(ChoiceOpt::new(
+            key_task_choice(vk),
+            format!("キー: {}", (vk as u8) as char),
+        ));
+    }
+    for (vk, name) in [
+        (0x20, "Space"),
+        (0x0D, "Enter"),
+        (0x1B, "Esc"),
+        (0x09, "Tab"),
+        (0x08, "Backspace"),
+        (0x2E, "Delete"),
+        (0x2D, "Insert"),
+        (0x25, "←"),
+        (0x26, "↑"),
+        (0x27, "→"),
+        (0x28, "↓"),
+        (0x24, "Home"),
+        (0x23, "End"),
+        (0x21, "PageUp"),
+        (0x22, "PageDown"),
+    ] {
+        out.push(ChoiceOpt::new(
+            key_task_choice(vk),
+            format!("キー: {name}"),
+        ));
+    }
+    for i in 0..12u16 {
+        // F1-F12
+        out.push(ChoiceOpt::new(
+            key_task_choice(0x70 + i),
+            format!("キー: F{}", i + 1),
+        ));
+    }
+    out
 }
 
 /// 選択肢の値 → 実際に書くタスク ID。選択肢の 0 は「既定」を表すが、実機
@@ -836,6 +909,11 @@ impl DeviceDriver for HidppDriver {
                 if can_disable {
                     opts.insert(1, ChoiceOpt::new(-1, "無効"));
                 }
+                if kind == DeviceKind::Mouse {
+                    // マウスボタンにはキーボードのキーも割り当てられる
+                    // (divert + ホスト実行。ファーム置換ではない)。
+                    opts.extend(key_choices());
+                }
                 let mut s = SettingSpec::choice(
                     &format!("reprog_{:04x}", c.cid),
                     sec,
@@ -845,6 +923,12 @@ impl DeviceDriver for HidppDriver {
                 if can_disable {
                     s.help = Some(
                         "「無効」は押しても何も起きなくします (このアプリが起動している間だけ)"
+                            .into(),
+                    );
+                }
+                if kind == DeviceKind::Mouse {
+                    s.help = Some(
+                        "「キー: …」の割り当ては、このアプリが起動している間だけ効きます"
                             .into(),
                     );
                 }
@@ -870,9 +954,25 @@ impl DeviceDriver for HidppDriver {
         for c in &self.controls {
             if let Ok((flags, tid)) = self.session.control_reporting(c.cid) {
                 let can_disable = kind == DeviceKind::Keyboard && c.divertable();
+                let mut choice = choice_for_reporting(c.cid, flags, tid, can_disable);
+                if kind == DeviceKind::Mouse {
+                    // キー割り当て中は、ファームの報告 (割り当て先 = 自分
+                    // 自身 + divert) からはどのキーか分からないため、
+                    // ドライバが覚えている選択肢を返す。報告と食い違う
+                    // 記憶 (divert が落ちている等) は捨てる。
+                    let diverted = flags & 0x01 != 0;
+                    let mut map = self.key_assign.lock().unwrap_or_else(|p| p.into_inner());
+                    if diverted && tid == c.cid {
+                        if let Some(&kc) = map.get(&c.cid) {
+                            choice = kc;
+                        }
+                    } else {
+                        map.remove(&c.cid);
+                    }
+                }
                 settings.insert(
                     format!("reprog_{:04x}", c.cid),
-                    SettingValue::Choice(choice_for_reporting(c.cid, flags, tid, can_disable)),
+                    SettingValue::Choice(choice),
                 );
             }
         }
@@ -933,7 +1033,15 @@ impl DeviceDriver for HidppDriver {
                         .iter()
                         .find(|c| c.cid == cid)
                         .is_some_and(|c| c.divertable());
-                    if kind == DeviceKind::Keyboard && divertable {
+                    if is_key_task(choice) {
+                        // キー割り当て: 割り当て先を自分自身にして divert
+                        // を立て、押下はホスト側がキーとして送る。
+                        self.key_assign
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(cid, choice);
+                        self.session.set_control_task_and_divert(cid, cid, true)
+                    } else if kind == DeviceKind::Keyboard && divertable {
                         if choice == -1 {
                             self.session.set_control_task_and_divert(cid, cid, true)
                         } else {
@@ -944,8 +1052,25 @@ impl DeviceDriver for HidppDriver {
                             )
                         }
                     } else {
-                        self.session
-                            .set_control_task(cid, task_for_choice(cid, choice))
+                        // キー割り当てから別の割り当てへ戻すときは、
+                        // divert も一緒に落とす (ファーム置換だけ書くと
+                        // divert が立ったままになるため)。
+                        let had_key = self
+                            .key_assign
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&cid)
+                            .is_some();
+                        if had_key {
+                            self.session.set_control_task_and_divert(
+                                cid,
+                                task_for_choice(cid, choice),
+                                false,
+                            )
+                        } else {
+                            self.session
+                                .set_control_task(cid, task_for_choice(cid, choice))
+                        }
                     }
                 }
             },
@@ -1136,6 +1261,35 @@ mod tests {
             &last[..9],
             &[0x11, 4, 5, 0x30 | SW_ID, 0x00, 0x53, 0x01, 0x00, 0x56]
         );
+    }
+
+    #[test]
+    fn key_task_encoding() {
+        // Q = VK 0x51 → 疑似タスク ID 0x8051。実在 CID や番兵 (0 / -1) と
+        // 衝突しないこと。
+        assert_eq!(key_task_choice(0x51), 0x8051);
+        assert!(is_key_task(key_task_choice(0x51)));
+        assert!(is_key_task(key_task_choice(0x20))); // Space
+        assert!(!is_key_task(0));
+        assert!(!is_key_task(-1));
+        assert!(!is_key_task(0x0056)); // 実在 CID (進むボタン)
+        assert!(!is_key_task(0x8100));
+    }
+
+    #[test]
+    fn key_choices_cover_game_keys() {
+        let choices = key_choices();
+        let values: Vec<i64> = choices.iter().map(|c| c.value).collect();
+        for vk in [0x51u16, 0x45, 0x20] {
+            // Q / E / Space
+            assert!(values.contains(&key_task_choice(vk)), "VK {vk:#x}");
+        }
+        // 値はすべて疑似タスク ID の範囲内で重複しない。
+        assert!(values.iter().all(|&v| is_key_task(v)));
+        let mut sorted = values.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), values.len());
     }
 
     #[test]
