@@ -1129,25 +1129,23 @@ impl DeviceDriver for HidppDriver {
                             )
                         }
                     } else {
-                        // キー割り当てから別の割り当てへ戻すときは、
-                        // divert も一緒に落とす (ファーム置換だけ書くと
-                        // divert が立ったままになるため)。
-                        let had_key = self
-                            .key_assign
+                        // マウスボタン: キー以外の割り当てはファーム側で
+                        // 実行させるため、divert は必ず落として書く。
+                        // divert が立ったままだと押下がホストへ転送され、
+                        // 既定 (0) では受け手の表に無くボタンが効かなく
+                        // なる (実機確認 2026-11-30: 既定で効かず、
+                        // 「戻るボタン」の明示指定でのみ効いた。前セッ
+                        // ションのキー割り当てが残した divert を、この
+                        // セッションの記憶だけで落とすか決めてはいけない)。
+                        self.key_assign
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .remove(&cid)
-                            .is_some();
-                        if had_key {
-                            self.session.set_control_task_and_divert(
-                                cid,
-                                task_for_choice(cid, choice),
-                                false,
-                            )
-                        } else {
-                            self.session
-                                .set_control_task(cid, task_for_choice(cid, choice))
-                        }
+                            .remove(&cid);
+                        self.session.set_control_task_and_divert(
+                            cid,
+                            task_for_choice(cid, choice),
+                            false,
+                        )
                     }
                 }
             },
