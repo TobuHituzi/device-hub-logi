@@ -1625,7 +1625,15 @@ pub fn apply_local(s: &mut DeviceState, change: &Change) {
 pub fn diff_changes(caps: &Capabilities, cur: &DeviceState, target: &DeviceState) -> Vec<Change> {
     let mut out: Vec<Change> = vec![];
     for (id, v) in &target.settings {
-        if caps.setting(id).is_some() && cur.settings.get(id) != Some(v) {
+        let Some(spec) = caps.setting(id) else { continue };
+        // 選択式の設定は、選択肢に無い値を書き戻さない。保存済み状態に
+        // 混入した壊れた値 (読み違いの化石など) が復元で実機へ戻るのを防ぐ。
+        if let SettingKind::Choice { options } = &spec.kind {
+            if !options.iter().any(|o| o.value == v.as_choice()) {
+                continue;
+            }
+        }
+        if cur.settings.get(id) != Some(v) {
             out.push(Change::Setting {
                 id: id.clone(),
                 value: v.clone(),
@@ -2108,6 +2116,48 @@ mod worker_queue_tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn diff_changes_never_emits_unlisted_choice_values() {
+        let (_, caps, cur) = demo_kb();
+        // 選択肢のある設定を 1 つ拾う。
+        let (sid, valid) = caps
+            .settings
+            .iter()
+            .find_map(|sp| match &sp.kind {
+                SettingKind::Choice { options } if options.len() >= 2 => {
+                    Some((sp.id.clone(), options[1].value))
+                }
+                _ => None,
+            })
+            .expect("demo caps に選択式の設定があるはず");
+        // 選択肢に無い値 (壊れた保存の化石) は差分に出さない。
+        let mut target = cur.clone();
+        target
+            .settings
+            .insert(sid.clone(), SettingValue::Choice(987_654));
+        let changes = diff_changes(&caps, &cur, &target);
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, Change::Setting { id, .. } if *id == sid)),
+            "選択肢に無い値が差分に出た"
+        );
+        // 選択肢にある値なら通常どおり差分に出る。
+        let mut target = cur.clone();
+        target
+            .settings
+            .insert(sid.clone(), SettingValue::Choice(valid));
+        if cur.settings.get(&sid) != target.settings.get(&sid) {
+            let changes = diff_changes(&caps, &cur, &target);
+            assert!(
+                changes
+                    .iter()
+                    .any(|c| matches!(c, Change::Setting { id, .. } if *id == sid)),
+                "選択肢にある値が差分に出ない"
+            );
+        }
     }
 
     #[test]

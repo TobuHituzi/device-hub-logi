@@ -225,11 +225,19 @@ impl Shell {
                             let Some(st) = this.cur().and_then(|s| s.state.clone()) else {
                                 return;
                             };
-                            let file = rfd::FileDialog::new()
-                                .set_file_name(format!("{}.devhub.json", name.replace(' ', "_")))
-                                .add_filter("Device Hub", &["json"])
-                                .save_file();
-                            if let Some(f) = file {
+                            // ファイルダイアログを UI スレッドで同期表示すると
+                            // アプリごと落ちるため、専用スレッドで開いて結果だけ受ける。
+                            let default_name =
+                                format!("{}.devhub.json", name.replace(' ', "_"));
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            std::thread::spawn(move || {
+                                let f = rfd::FileDialog::new()
+                                    .set_file_name(default_name)
+                                    .add_filter("Device Hub", &["json"])
+                                    .save_file();
+                                let _ = tx.send(f);
+                            });
+                            if let Some(f) = rx.recv().ok().flatten() {
                                 match serde_json::to_string_pretty(&st)
                                     .map(|s| std::fs::write(&f, s))
                                 {
@@ -255,10 +263,15 @@ impl Shell {
                         Btn::Glass,
                         cx,
                         |this, _, cx| {
-                            let Some(f) = rfd::FileDialog::new()
-                                .add_filter("Device Hub", &["json"])
-                                .pick_file()
-                            else {
+                            // 書き出しと同じく、ダイアログは専用スレッドで開く。
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            std::thread::spawn(move || {
+                                let f = rfd::FileDialog::new()
+                                    .add_filter("Device Hub", &["json"])
+                                    .pick_file();
+                                let _ = tx.send(f);
+                            });
+                            let Some(f) = rx.recv().ok().flatten() else {
                                 return;
                             };
                             let parsed = std::fs::read_to_string(&f)
