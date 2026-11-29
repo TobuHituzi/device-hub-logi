@@ -757,7 +757,8 @@ fn is_key_task(choice: i64) -> bool {
     (KEY_TASK_BASE as i64..KEY_TASK_BASE as i64 + 0x100).contains(&choice)
 }
 
-/// キー割り当ての選択肢一覧 (英字・数字・Space 等・矢印・F1-F12)。
+/// キー割り当ての選択肢一覧 (英字・数字・Space 等・矢印・F1-F24・
+/// 修飾キー・記号・テンキー・日本語入力キー)。
 fn key_choices() -> Vec<ChoiceOpt> {
     let mut out = Vec::new();
     for vk in 0x41u16..=0x5A {
@@ -801,6 +802,69 @@ fn key_choices() -> Vec<ChoiceOpt> {
         out.push(ChoiceOpt::new(
             key_task_choice(0x70 + i),
             format!("キー: F{}", i + 1),
+        ));
+    }
+    for i in 0..12u16 {
+        // F13-F24
+        out.push(ChoiceOpt::new(
+            key_task_choice(0x7C + i),
+            format!("キー: F{}", i + 13),
+        ));
+    }
+    for (vk, name) in [
+        // 修飾キー (ボタンを押している間ホールドされる)。
+        (0xA2, "左 Ctrl"),
+        (0xA3, "右 Ctrl"),
+        (0xA0, "左 Shift"),
+        (0xA1, "右 Shift"),
+        (0xA4, "左 Alt"),
+        (0xA5, "右 Alt"),
+        (0x5B, "左 Win"),
+        (0x5C, "右 Win"),
+        // ロック・制御キー。
+        (0x14, "Caps Lock"),
+        (0x90, "Num Lock"),
+        (0x91, "Scroll Lock"),
+        (0x13, "Pause"),
+        // 記号キー (日本語配列で入力される文字で表記)。
+        (0xBD, "-"),
+        (0xBB, ";"),
+        (0xBA, ":"),
+        (0xC0, "@"),
+        (0xDB, "["),
+        (0xDD, "]"),
+        (0xDC, "\\"),
+        (0xDE, "^"),
+        (0xBC, ","),
+        (0xBE, "."),
+        (0xBF, "/"),
+        // 日本語入力キー。
+        (0x1D, "無変換"),
+        (0x1C, "変換"),
+        (0x19, "半角/全角"),
+    ] {
+        out.push(ChoiceOpt::new(
+            key_task_choice(vk),
+            format!("キー: {name}"),
+        ));
+    }
+    for vk in 0x60u16..=0x69 {
+        // テンキー 0-9
+        out.push(ChoiceOpt::new(
+            key_task_choice(vk),
+            format!("キー: テンキー{}", vk - 0x60),
+        ));
+    }
+    for (vk, name) in [
+        (0x6A, "テンキー *"),
+        (0x6B, "テンキー +"),
+        (0x6D, "テンキー -"),
+        (0x6E, "テンキー ."),
+        (0x6F, "テンキー /"),
+    ] {
+        out.push(ChoiceOpt::new(
+            key_task_choice(vk),
+            format!("キー: {name}"),
         ));
     }
     out

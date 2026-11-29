@@ -74,12 +74,25 @@ mod imp {
 
     fn action_for(tid: u16) -> Option<Act> {
         // マウスボタンへのキー割り当て (疑似タスク ID: 0x8000 | VK コード)。
-        // 矢印・編集キー系は拡張キーとして送る。
+        // 矢印・編集キー系と右修飾・Win・Num Lock は拡張キーとして送る。
         if (0x8000..0x8100).contains(&tid) {
             let vk = tid & 0x00FF;
             let ext = matches!(
                 vk,
-                0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x28 | 0x2D | 0x2E
+                0x21 | 0x22
+                    | 0x23
+                    | 0x24
+                    | 0x25
+                    | 0x26
+                    | 0x27
+                    | 0x28
+                    | 0x2D
+                    | 0x2E
+                    | 0x5B
+                    | 0x5C
+                    | 0x90
+                    | 0xA3
+                    | 0xA5
             );
             return Some(Act::Vk(vk, ext));
         }
