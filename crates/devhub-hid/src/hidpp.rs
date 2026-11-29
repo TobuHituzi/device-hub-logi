@@ -402,8 +402,21 @@ impl Session {
     /// (実機確認 2026-11-20、K860 の検索キー)。マウスのボタン同士の
     /// 割り当てはファーム側で置換されるため divert は不要。
     pub fn set_control_task_and_divert(&self, cid: u16, tid: u16, divert: bool) -> HubResult<()> {
-        let flags = self.current_flags(cid)?;
-        self.set_control_reporting(cid, divert_flags(flags, divert), tid)
+        // 書き込み後に読み戻し、割り当て先と divert が意図どおりに
+        // なったか確かめる。一致しなければ書き直す (最大3回)。
+        // 実機 (MX Ergo, 2026-11-30): キー割り当てを既定に戻しても
+        // divert 解除がその場では効かず、アプリ再起動まで戻らなかった。
+        for _ in 0..3 {
+            let flags = self.current_flags(cid)?;
+            self.set_control_reporting(cid, divert_flags(flags, divert), tid)?;
+            let (got_flags, got_tid) = self.control_reporting(cid)?;
+            if got_tid == tid && (got_flags & 0x01 != 0) == divert {
+                return Ok(());
+            }
+        }
+        Err(HubError::Protocol(
+            "割り当ての読み戻しが一致しない".into(),
+        ))
     }
 }
 
@@ -1423,26 +1436,61 @@ mod tests {
     #[test]
     fn set_control_task_and_divert_writes_divert_bits() {
         let (s, ch) = mock_session_reprog(1);
-        // 有効化: fn2 (フラグ 0x00) → fn3 はフラグ 0x03 で書く。
+        // mock_sent にはセッション構築時の要求も入るため、開始位置を基準にする。
+        let base = ch.mock_sent().len();
+        // 有効化: fn2 (フラグ 0x00) → fn3 はフラグ 0x03 で書く →
+        // 読み戻し (フラグ 0x01・割り当て先一致) で確認。
         ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x00, 0x00, 0x0A]));
         ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x01, 0x00, 0xE5]));
         s.set_control_task_and_divert(0x00D4, 0x00E5, true).unwrap();
         let sent = ch.mock_sent();
-        let last = sent.last().unwrap();
         assert_eq!(
-            &last[..9],
+            &sent[base + 1][..9],
             &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0xD4, 0x03, 0x00, 0xE5]
         );
-        // 解除: fn2 (フラグ 0x01) → fn3 はフラグ 0x02 で書く。
+        // 解除: fn2 (フラグ 0x01) → fn3 はフラグ 0x02 で書く →
+        // 読み戻し (フラグ 0x00・割り当て先一致) で確認。
         ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x01, 0x00, 0xE5]));
         ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x00, 0x00, 0xD4]));
         s.set_control_task_and_divert(0x00D4, 0x00D4, false).unwrap();
         let sent = ch.mock_sent();
-        let last = sent.last().unwrap();
         assert_eq!(
-            &last[..9],
+            &sent[base + 4][..9],
             &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0xD4, 0x02, 0x00, 0xD4]
         );
+    }
+
+    #[test]
+    fn set_control_task_and_divert_retries_until_readback_matches() {
+        let (s, ch) = mock_session_reprog(1);
+        // 1回目: 書き込んでも読み戻しでは divert が立ったまま → 書き直す。
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x01, 0x00, 0x53]));
+        ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x01, 0x00, 0x53]));
+        // 2回目: 読み戻しで解除を確認できる。
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x01, 0x00, 0x53]));
+        ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x00, 0x00, 0x53]));
+        s.set_control_task_and_divert(0x0053, 0x0053, false).unwrap();
+        // fn3 が2回書かれたこと。
+        let sent = ch.mock_sent();
+        let writes = sent.iter().filter(|f| f[3] == (0x30 | SW_ID)).count();
+        assert_eq!(writes, 2);
+    }
+
+    #[test]
+    fn set_control_task_and_divert_errors_when_readback_never_matches() {
+        let (s, ch) = mock_session_reprog(1);
+        // 3回とも読み戻しで divert が立ったまま → エラーにする。
+        for _ in 0..3 {
+            ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x01, 0x00, 0x53]));
+            ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
+            ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x01, 0x00, 0x53]));
+        }
+        let e = s.set_control_task_and_divert(0x0053, 0x0053, false).unwrap_err();
+        assert!(matches!(e, HubError::Protocol(_)), "{e:?}");
     }
 
     #[test]
