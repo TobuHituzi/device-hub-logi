@@ -13,6 +13,8 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain (rust-toolchain.toml)
@@ -25,7 +27,18 @@ jobs:
         run: cargo build --release --locked -p device-hub -p devhub-obs
       - name: Stage Windows distribution
         run: ./scripts/package-windows.ps1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: device-hub-windows-x64
-          path: dist/
+      - name: Publish to GitHub Releases (latest-build)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          Compress-Archive -Path dist/* -DestinationPath device-hub-windows-x64.zip -Force
+          gh release view latest-build 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create latest-build --prerelease --title "最新ビルド (main)" --notes "main ブランチの最新ビルド。CI が自動で差し替える。"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          gh release upload latest-build device-hub-windows-x64.zip --clobber
+          if ($LASTEXITCODE -ne 0) { exit 1 }
