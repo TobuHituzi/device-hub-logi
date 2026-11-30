@@ -26,6 +26,10 @@ pub struct AutoForm {
     pub rule_leave: usize,
     /// 編集中のルール (Some ならフォームは更新モード)。
     pub edit_rule: Option<usize>,
+    /// 「選んで適用」を開いているプロファイル。
+    pub apply_pick: Option<usize>,
+    /// 「選んで適用」で選択中の対象デバイス (プロファイル内の index)。
+    pub apply_sel: std::collections::BTreeSet<usize>,
 }
 
 impl Default for AutoForm {
@@ -36,6 +40,8 @@ impl Default for AutoForm {
             rule_fg: usize::MAX,
             rule_leave: usize::MAX,
             edit_rule: None,
+            apply_pick: None,
+            apply_sel: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -132,6 +138,17 @@ impl Shell {
     /// 保存プロファイルを今すぐ適用する (受理できない分は保留キューへ)。
     /// 対象デバイスが複数あるバンドルは全デバイスへ流す。
     pub fn apply_profile(&mut self, pi: usize, cx: &mut Context<Self>) {
+        self.apply_profile_sel(pi, None, cx);
+    }
+
+    /// 保存プロファイルを適用する。`sel` が Some なら、対象デバイスの
+    /// index が含まれる分だけ流す (「選んで適用」用)。
+    pub fn apply_profile_sel(
+        &mut self,
+        pi: usize,
+        sel: Option<&std::collections::BTreeSet<usize>>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(p) = self.prefs.profiles.get(pi).cloned() else {
             return;
         };
@@ -139,8 +156,17 @@ impl Shell {
             self.toast("対象デバイスがありません", true, cx);
             return;
         }
+        if sel.is_some_and(|s| s.is_empty()) {
+            self.toast("適用するデバイスが選択されていません", true, cx);
+            return;
+        }
         let (mut sent, mut held, mut n) = (0usize, 0usize, 0usize);
-        for t in &p.devices {
+        for (ti, t) in p.devices.iter().enumerate() {
+            if let Some(s) = sel {
+                if !s.contains(&ti) {
+                    continue;
+                }
+            }
             let id = DeviceId(t.device.clone());
             if self.hub.session(&id).is_none()
                 && self.hub.devices.iter().any(|d| d.id == id && d.supported)
@@ -260,6 +286,7 @@ impl Shell {
                 .collect::<Vec<_>>()
                 .join("・");
             let recording = self.rec_profile == Some(i);
+            let picking = self.auto_form.apply_pick == Some(i);
             let mut btns = div().flex().items_center().gap(px(8.));
             if recording {
                 btns = btns.child(ui::chip("録画中", p.warn));
@@ -282,6 +309,29 @@ impl Shell {
                     Btn::Glass,
                     cx,
                     move |this, _, cx| this.apply_profile(i, cx),
+                ))
+                .child(ui::button(
+                    format!("prof-pick-{i}"),
+                    if picking { "閉じる" } else { "選んで適用" },
+                    Some("check"),
+                    if picking { Btn::Glass } else { Btn::Ghost },
+                    cx,
+                    move |this, _, cx| {
+                        if this.auto_form.apply_pick == Some(i) {
+                            this.auto_form.apply_pick = None;
+                        } else {
+                            this.auto_form.apply_pick = Some(i);
+                            // 既定は全デバイス選択。
+                            let n = this
+                                .prefs
+                                .profiles
+                                .get(i)
+                                .map(|p| p.devices.len())
+                                .unwrap_or(0);
+                            this.auto_form.apply_sel = (0..n).collect();
+                        }
+                        cx.notify();
+                    },
                 ))
                 .child(ui::button(
                     format!("prof-cap-{i}"),
@@ -394,12 +444,74 @@ impl Shell {
                                 this.rec_profile = Some(r - 1);
                             }
                         }
+                        if this.auto_form.apply_pick == Some(i) {
+                            this.auto_form.apply_pick = None;
+                        } else if let Some(pk) = this.auto_form.apply_pick {
+                            if pk > i {
+                                this.auto_form.apply_pick = Some(pk - 1);
+                            }
+                        }
                         this.prefs.save();
                         cx.notify();
                     },
                 )),
             );
             prof_body = prof_body.child(row);
+            if picking {
+                let target_names: Vec<String> = prof
+                    .devices
+                    .iter()
+                    .map(|t| {
+                        devs.iter()
+                            .find(|(id, _)| id.0 == t.device)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| t.device.clone())
+                    })
+                    .collect();
+                let sel = self.auto_form.apply_sel.clone();
+                prof_body = prof_body.child(ui::row(
+                    "適用するデバイス",
+                    Some("選んだデバイスの分だけ適用します"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(chips_row_multi(
+                            "prof-pick-dev",
+                            &target_names,
+                            &sel,
+                            cx,
+                            Rc::new(|this, j, cx| {
+                                let s = &mut this.auto_form.apply_sel;
+                                if !s.remove(&j) {
+                                    s.insert(j);
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(ui::button(
+                            "prof-pick-apply",
+                            "選択したデバイスに適用",
+                            Some("play"),
+                            Btn::Primary,
+                            cx,
+                            move |this, _, cx| {
+                                let sel = this.auto_form.apply_sel.clone();
+                                if sel.is_empty() {
+                                    this.toast(
+                                        "適用するデバイスが選択されていません",
+                                        true,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                this.apply_profile_sel(i, Some(&sel), cx);
+                                this.auto_form.apply_pick = None;
+                                cx.notify();
+                            },
+                        )),
+                ));
+            }
         }
         // 新規作成フォーム — 対象デバイスは複数選べ、全デバイスへまとめて
         // 適用するバンドルになる (録画は対象内の各デバイスの変更を振り分ける)。

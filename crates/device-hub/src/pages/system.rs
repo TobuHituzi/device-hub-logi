@@ -372,8 +372,10 @@ impl Shell {
             body = body
                 .child(ui::faint("プリセットは現在選択中の構成にだけ反映されます。").py(px(6.)));
         }
+        let model_owned = model.to_string();
         for (i, pr) in list.iter().enumerate() {
-            let (a, b, c) = (pr.clone(), pr.clone(), pr.clone());
+            let (a, b, c, o) = (pr.clone(), pr.clone(), pr.clone(), pr.clone());
+            let m_row = model_owned.clone();
             body = body.child(
                 div()
                     .flex()
@@ -392,6 +394,50 @@ impl Shell {
                         move |this, _, cx| match crate::presets::load(&a) {
                             Ok(st) => this.apply_preset(&a.name, st, cx),
                             Err(e) => this.toast(format!("読み込めません: {e}"), true, cx),
+                        },
+                    ))
+                    .child(ui::button(
+                        format!("pre-over-{i}"),
+                        "上書き",
+                        Some("save"),
+                        Btn::Ghost,
+                        cx,
+                        move |this, _, cx| {
+                            let name = o.name.clone();
+                            let m = m_row.clone();
+                            this.confirm(
+                                "プリセットを上書き",
+                                &format!(
+                                    "「{name}」の中身を、現在の設定で上書きします。"
+                                ),
+                                "上書き",
+                                false,
+                                Rc::new(move |this, _, cx| {
+                                    let Some(st) =
+                                        this.cur().and_then(|s| s.state.clone())
+                                    else {
+                                        this.toast(
+                                            "デバイスの状態が読み込まれていません",
+                                            true,
+                                            cx,
+                                        );
+                                        return;
+                                    };
+                                    match crate::presets::save(&m, &name, &st) {
+                                        Ok(()) => this.toast(
+                                            format!("「{name}」を上書きしました"),
+                                            false,
+                                            cx,
+                                        ),
+                                        Err(e) => this.toast(
+                                            format!("上書きできません: {e}"),
+                                            true,
+                                            cx,
+                                        ),
+                                    }
+                                }),
+                                cx,
+                            );
                         },
                     ))
                     .child(ui::icon_button(
