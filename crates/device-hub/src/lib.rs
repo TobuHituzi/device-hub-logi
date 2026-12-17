@@ -24,6 +24,7 @@ pub mod motion;
 pub mod overlay;
 pub mod pages;
 pub mod palette;
+pub mod power;
 pub mod prefs;
 pub mod presets;
 pub mod procmon;

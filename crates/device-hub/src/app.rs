@@ -541,6 +541,32 @@ impl Shell {
             .detach();
         }
 
+        // スリープ復帰イベント: ポーリングを待たず即座に再列挙・起床検知する。
+        // デバイスの再列挙が遅れる場合に備え、1 秒後と 3 秒後にもう一度走らせる。
+        if let Some(mut prx) = crate::power::start() {
+            cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+                while prx.next().await.is_some() {
+                    for delay in [0u64, 1, 3] {
+                        if delay > 0 {
+                            cx.background_executor()
+                                .timer(Duration::from_secs(delay))
+                                .await;
+                        }
+                        let alive = this
+                            .update(cx, |this, _cx| {
+                                this.hub.scan();
+                                this.hub.poll_wake();
+                            })
+                            .is_ok();
+                        if !alive {
+                            return;
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+
         // 定期: 列挙 (2 秒)、HID++ の起床検知 (2 秒へ短縮、旧 6 秒)、バッテリー (30 秒)。
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let mut ticks = 0u32;
