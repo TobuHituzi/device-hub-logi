@@ -395,7 +395,7 @@ pub struct Shell {
     /// タスクトレイアイコン (自動起動/トレイ格納/電池表示が有効な間だけ出す)。
     pub(crate) tray: Option<crate::tray::Tray>,
     /// Xbox コントローラーの電池残量 (xbox.rs のスレッドが 60 秒ごとに更新)。
-    xbox: Vec<crate::xbox::XboxBattery>,
+    pub(crate) xbox: Vec<crate::xbox::XboxBattery>,
     /// アプリ本体の更新状態 (設定 > このアプリについて に表示)。
     pub update_phase: crate::updater::UpdatePhase,
     /// 更新処理スレッドへの送信チャネル。
