@@ -126,7 +126,7 @@ fn poll_batteries() -> Vec<XboxBattery> {
             name,
             percent,
             charging,
-            connection,
+            connection: connection.to_string(),
         });
     }
     out
