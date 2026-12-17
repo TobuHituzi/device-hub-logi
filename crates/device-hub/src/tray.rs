@@ -179,7 +179,7 @@ mod imp {
     use super::{icon_uid_candidate, BatteryEntry, IconKind, Tray, TrayEvent};
     use futures::channel::mpsc::UnboundedSender;
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::{LazyLock, Mutex};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
@@ -232,7 +232,8 @@ mod imp {
 
     static STATE: Mutex<Option<State>> = Mutex::new(None);
     static BATTERY: Mutex<Vec<BatteryEntry>> = Mutex::new(Vec::new());
-    static ICONS: Mutex<HashMap<String, DeviceIcon>> = Mutex::new(HashMap::new());
+    static ICONS: LazyLock<Mutex<HashMap<String, DeviceIcon>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -430,7 +431,7 @@ mod imp {
         if dc.is_null() {
             return None;
         }
-        let mut bmi = BITMAPINFO {
+        let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: ICON_PX,
