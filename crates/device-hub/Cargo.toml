@@ -1,6 +1,6 @@
 [package]
 name = "device-hub"
-version = "0.4.1"
+version = "0.4.2"
 edition.workspace = true
 license.workspace = true
 description = "Device HUB — ブラウザ無しでマウス/キーボードを設定する GPUI フロントエンド (Liquid Glass)"
@@ -27,6 +27,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_LibraryLoader",

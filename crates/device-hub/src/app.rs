@@ -967,6 +967,7 @@ impl Shell {
                     },
                     show_icon: self.prefs.battery_icons
                         && !self.prefs.battery_icon_hidden.contains(&d.id.0),
+                    asleep: d.asleep,
                 });
             }
             for x in &self.xbox {
@@ -979,10 +980,15 @@ impl Shell {
                     percent: x.percent,
                     charging: x.charging,
                     kind: crate::tray::IconKind::Controller,
+                    asleep: false,
                 });
             }
         }
-        crate::tray::set_battery(entries);
+        crate::tray::set_battery(
+            entries,
+            crate::tray::DisplayMode::from_pref(&self.prefs.battery_display),
+            self.prefs.battery_strip_pill,
+        );
     }
 
     /// prefs の自動起動/トレイ格納に合わせてアイコンの有無を同期する

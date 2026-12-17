@@ -360,22 +360,65 @@ impl Shell {
         );
 
 
-        // デバイスごとの残量アイコン (トレイ) の表示設定。
-        let mut battery_icons_body = ui::body().pb(px(12.)).child(ui::row_first(
-            "デバイスごとに残量アイコンを表示",
-            Some("接続中のデバイスごとに、種類の絵柄と残量％のアイコンをタスクトレイに出します"),
-            ui::toggle(
-                "battery-icons",
-                self.prefs.battery_icons,
-                cx,
-                |this, on, cx| {
-                    this.prefs.battery_icons = on;
-                    this.prefs.save();
-                    this.sync_tray(cx);
-                    cx.notify();
-                },
-            ),
-        ));
+        // 電池残量の表示設定 (ストリップ / 個別アイコン / なし)。
+        let display_idx = match crate::tray::DisplayMode::from_pref(&self.prefs.battery_display) {
+            crate::tray::DisplayMode::Strip => 0,
+            crate::tray::DisplayMode::Icons => 1,
+            crate::tray::DisplayMode::None => 2,
+        };
+        let mut battery_icons_body = ui::body()
+            .pb(px(12.))
+            .child(ui::row_first(
+                "表示方式",
+                Some("ストリップはタスクバーの時計の左に「絵柄 残量％」を横並びで出します"),
+                ui::segmented(
+                    "battery-display",
+                    &["ストリップ".into(), "トレイアイコン".into(), "なし".into()],
+                    display_idx,
+                    cx,
+                    |this, i, cx| {
+                        this.prefs.battery_display = match i {
+                            1 => "icons",
+                            2 => "none",
+                            _ => "strip",
+                        }
+                        .into();
+                        this.prefs.save();
+                        this.sync_tray(cx);
+                    },
+                )
+                .w(px(280.)),
+            ))
+            .child(ui::row(
+                "ピル背景",
+                Some("ストリップでデバイスごとにカプセル型の背景を付けます"),
+                ui::toggle(
+                    "battery-strip-pill",
+                    self.prefs.battery_strip_pill,
+                    cx,
+                    |this, on, cx| {
+                        this.prefs.battery_strip_pill = on;
+                        this.prefs.save();
+                        this.sync_tray(cx);
+                        cx.notify();
+                    },
+                ),
+            ))
+            .child(ui::row(
+                "デバイスごとに残量を表示",
+                Some("接続中のデバイスごとに種類の絵柄と残量％を表示します"),
+                ui::toggle(
+                    "battery-icons",
+                    self.prefs.battery_icons,
+                    cx,
+                    |this, on, cx| {
+                        this.prefs.battery_icons = on;
+                        this.prefs.save();
+                        this.sync_tray(cx);
+                        cx.notify();
+                    },
+                ),
+            ));
         let mut icon_devices: Vec<(String, String)> = Vec::new();
         for d in &self.hub.devices {
             if d.battery.is_some_and(|b| b.percent.is_some()) {
@@ -402,7 +445,7 @@ impl Shell {
             let shown = !self.prefs.battery_icon_hidden.contains(&key);
             let toggle_key = key.clone();
             battery_icons_body = battery_icons_body.child(ui::row(
-                &format!("{name} のアイコン"),
+                &format!("{name} を表示"),
                 None,
                 ui::toggle(
                     SharedString::from(format!("battery-icon-{key}")),
@@ -422,7 +465,7 @@ impl Shell {
             ));
         }
         let battery_icons_card =
-            ui::card_titled("トレイの残量アイコン", "battery-full", None).child(battery_icons_body);
+            ui::card_titled("電池残量の表示", "battery-full", None).child(battery_icons_body);
 
         let upd_state = self.update_phase.clone();
         let upd_status = match &upd_state {

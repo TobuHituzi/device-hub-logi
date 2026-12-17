@@ -50,6 +50,13 @@ pub struct Prefs {
     /// 残量アイコンを非表示にするデバイスキーのリスト。
     #[serde(default)]
     pub battery_icon_hidden: Vec<String>,
+    /// 電池残量の表示方式: "strip" (タスクバーストリップ、既定) |
+    /// "icons" (個別トレイアイコン) | "none"。
+    #[serde(default = "default_battery_display")]
+    pub battery_display: String,
+    /// ストリップでデバイスごとにピル (カプセル) 背景を付ける。
+    #[serde(default)]
+    pub battery_strip_pill: bool,
     /// 起動時にアプリ本体の更新を確認する (既定は ON)。
     #[serde(default = "default_true")]
     pub auto_update_check: bool,
@@ -81,6 +88,10 @@ pub struct Prefs {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_battery_display() -> String {
+    "strip".into()
 }
 
 fn default_usb_hub() -> u16 {
@@ -196,6 +207,8 @@ impl Default for Prefs {
             battery_tray: true,
             battery_icons: true,
             battery_icon_hidden: vec![],
+            battery_display: default_battery_display(),
+            battery_strip_pill: false,
             auto_update_check: true,
             nicknames: Default::default(),
             eq_presets: vec![],
