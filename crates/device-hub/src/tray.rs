@@ -182,7 +182,7 @@ mod imp {
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
+        CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
         DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GetDC, LineTo, MoveToEx,
         Rectangle, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
@@ -194,7 +194,7 @@ mod imp {
         NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateBitmap, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
         DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
         GetMessageW, IsIconic, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW,
         SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, HWND_MESSAGE,
