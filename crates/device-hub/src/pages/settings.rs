@@ -328,6 +328,21 @@ impl Shell {
                     ),
                 ))
                 .child(ui::row(
+                    "トレイに電池残量を表示",
+                    Some("各デバイスと Xbox コントローラーの電池残量をツールチップとメニューに表示します"),
+                    ui::toggle(
+                        "battery-tray",
+                        self.prefs.battery_tray,
+                        cx,
+                        |this, on, cx| {
+                            this.prefs.battery_tray = on;
+                            this.prefs.save();
+                            this.sync_tray(cx);
+                            cx.notify();
+                        },
+                    ),
+                ))
+                .child(ui::row(
                     "起動時に前回の状態を復元",
                     Some("デバイスごとの前回の設定を覚えておき、起動時に自動で戻します"),
                     ui::toggle(

@@ -30,6 +30,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_Registry",
 ] }
 
@@ -39,9 +40,13 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Shutdown",
     "Win32_System_Threading",
+    "Win32_System_WinRT",
     "Win32_Media_Audio",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Devices_Power",
+    "Gaming_Input",
+    "System_Power",
 ] }
 
 [lints.clippy]

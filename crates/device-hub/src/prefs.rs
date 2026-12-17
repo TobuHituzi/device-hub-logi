@@ -41,6 +41,12 @@ pub struct Prefs {
     /// 起動時にデバイスの前回の状態を復元する (既定は ON)。
     #[serde(default = "default_true")]
     pub restore_last_state: bool,
+    /// タスクトレイに電池残量を表示する (既定は ON)。
+    #[serde(default = "default_true")]
+    pub battery_tray: bool,
+    /// 起動時にアプリ本体の更新を確認する (既定は ON)。
+    #[serde(default = "default_true")]
+    pub auto_update_check: bool,
     /// デバイスの別名 (DeviceId → 表示名)。
     pub nicknames: std::collections::BTreeMap<String, String>,
     /// ユーザーが保存した EQ プリセット (USB DAC 共通)。
@@ -181,6 +187,8 @@ impl Default for Prefs {
             minimize_to_tray: false,
             close_to_tray: false,
             restore_last_state: true,
+            battery_tray: true,
+            auto_update_check: true,
             nicknames: Default::default(),
             eq_presets: vec![],
             livefx: Default::default(),

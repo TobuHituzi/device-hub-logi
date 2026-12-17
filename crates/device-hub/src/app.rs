@@ -391,8 +391,10 @@ pub struct Shell {
     pub auto_form: crate::pages::auto::AutoForm,
 
     toast_timer: bool,
-    /// タスクトレイアイコン (自動起動/トレイ格納が有効な間だけ出す)。
+    /// タスクトレイアイコン (自動起動/トレイ格納/電池表示が有効な間だけ出す)。
     tray: Option<crate::tray::Tray>,
+    /// Xbox コントローラーの電池残量 (xbox.rs のスレッドが 60 秒ごとに更新)。
+    xbox: Vec<crate::xbox::XboxBattery>,
     /// ウィンドウをトレイに格納中か (起動時格納で立て、トレイの「開く」で下ろす)。
     in_tray: bool,
     /// 自窓の HWND — 最小化/背面中にワーキングセットを OS へ返すために使う。
@@ -490,6 +492,7 @@ impl Shell {
                             this.toast(m, e, cx);
                         }
                         this.after_msg(scan_succeeded, cx);
+                        this.sync_tray_battery();
                         cx.notify();
                     })
                     .is_ok();
@@ -499,6 +502,25 @@ impl Shell {
             }
         })
         .detach();
+
+        // Xbox コントローラーの電池残量 (60 秒ごと・専用スレッド)。
+        if let Some(mut xrx) = crate::xbox::start() {
+            cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+                while let Some(list) = xrx.next().await {
+                    let alive = this
+                        .update(cx, |this, cx| {
+                            this.xbox = list;
+                            this.sync_tray_battery();
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         // 定期: 列挙 (2 秒)、HID++ の起床検知 (6 秒)、バッテリー (30 秒)。
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
@@ -701,6 +723,7 @@ impl Shell {
             auto_form: Default::default(),
             toast_timer: false,
             tray: None,
+            xbox: Vec::new(),
             in_tray: false,
             #[cfg(windows)]
             hwnd: window_hwnd(window),
@@ -861,6 +884,43 @@ impl Shell {
             || self.prefs.start_in_tray
             || self.prefs.minimize_to_tray
             || self.prefs.close_to_tray
+            || self.prefs.battery_tray
+    }
+
+    /// 電池残量の一覧をトレイへ反映する (HID デバイス + Xbox コントローラー)。
+    /// 変化がなければ `tray::set_battery` の中で同じ内容を書き直すだけ。
+    pub fn sync_tray_battery(&mut self) {
+        let mut entries = Vec::new();
+        if self.prefs.battery_tray {
+            for d in &self.hub.devices {
+                let Some(b) = d.battery else { continue };
+                if b.percent.is_none() && !b.charging {
+                    continue;
+                }
+                let mut name = self
+                    .prefs
+                    .nicknames
+                    .get(&d.id.0)
+                    .cloned()
+                    .unwrap_or_else(|| d.name.clone());
+                if d.asleep {
+                    name.push_str(" (スリープ中)");
+                }
+                entries.push(crate::tray::BatteryEntry {
+                    name,
+                    percent: b.percent,
+                    charging: b.charging,
+                });
+            }
+            for x in &self.xbox {
+                entries.push(crate::tray::BatteryEntry {
+                    name: format!("{} [{}]", x.name, x.connection),
+                    percent: x.percent,
+                    charging: x.charging,
+                });
+            }
+        }
+        crate::tray::set_battery(entries);
     }
 
     /// prefs の自動起動/トレイ格納に合わせてアイコンの有無を同期する
@@ -878,6 +938,7 @@ impl Shell {
             }
             self.tray = None;
         }
+        self.sync_tray_battery();
     }
 
     fn on_tray_event(&mut self, ev: crate::tray::TrayEvent, cx: &mut Context<Self>) {
@@ -892,6 +953,14 @@ impl Shell {
                 // アイコンを消してから終わる (残像アイコンを残さない)。
                 self.tray = None;
                 cx.quit();
+            }
+            crate::tray::TrayEvent::CheckUpdate => {
+                // 結果はウィンドウ内のトースト / 設定カードに出すので窓を開く。
+                self.in_tray = false;
+                #[cfg(windows)]
+                crate::tray::show_window(self.hwnd);
+                self.go(Route::Settings, cx);
+                cx.notify();
             }
         }
     }
