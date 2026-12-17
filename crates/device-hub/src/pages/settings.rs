@@ -359,6 +359,71 @@ impl Shell {
                 )),
         );
 
+
+        // デバイスごとの残量アイコン (トレイ) の表示設定。
+        let mut battery_icons_body = ui::body().pb(px(12.)).child(ui::row_first(
+            "デバイスごとに残量アイコンを表示",
+            Some("接続中のデバイスごとに、種類の絵柄と残量％のアイコンをタスクトレイに出します"),
+            ui::toggle(
+                "battery-icons",
+                self.prefs.battery_icons,
+                cx,
+                |this, on, cx| {
+                    this.prefs.battery_icons = on;
+                    this.prefs.save();
+                    this.sync_tray(cx);
+                    cx.notify();
+                },
+            ),
+        ));
+        let mut icon_devices: Vec<(String, String)> = Vec::new();
+        for d in &self.hub.devices {
+            if d.battery.is_some_and(|b| b.percent.is_some()) {
+                let name = self
+                    .prefs
+                    .nicknames
+                    .get(&d.id.0)
+                    .cloned()
+                    .unwrap_or_else(|| d.name.clone());
+                icon_devices.push((d.id.0.clone(), name));
+            }
+        }
+        for x in &self.xbox {
+            icon_devices.push((format!("xbox:{}", x.id), x.name.clone()));
+        }
+        if icon_devices.is_empty() {
+            battery_icons_body = battery_icons_body.child(ui::row(
+                "接続中のデバイス",
+                Some("残量が取れるデバイスが接続されると、ここに個別の表示切替が出ます"),
+                ui::faint("なし"),
+            ));
+        }
+        for (key, name) in icon_devices {
+            let shown = !self.prefs.battery_icon_hidden.contains(&key);
+            let toggle_key = key.clone();
+            battery_icons_body = battery_icons_body.child(ui::row(
+                &format!("{name} のアイコン"),
+                None,
+                ui::toggle(
+                    SharedString::from(format!("battery-icon-{key}")),
+                    shown,
+                    cx,
+                    move |this, on, cx| {
+                        if on {
+                            this.prefs.battery_icon_hidden.retain(|k| k != &toggle_key);
+                        } else if !this.prefs.battery_icon_hidden.contains(&toggle_key) {
+                            this.prefs.battery_icon_hidden.push(toggle_key.clone());
+                        }
+                        this.prefs.save();
+                        this.sync_tray(cx);
+                        cx.notify();
+                    },
+                ),
+            ));
+        }
+        let battery_icons_card =
+            ui::card_titled("トレイの残量アイコン", "battery-full", None).child(battery_icons_body);
+
         let upd_state = self.update_phase.clone();
         let upd_status = match &upd_state {
             crate::updater::UpdatePhase::Idle => {
@@ -463,6 +528,7 @@ impl Shell {
                         // 起動まわりは Windows 専用 (レジストリ/トレイ)。
                         if cfg!(windows) {
                             cards.push(startup.into_any_element());
+                            cards.push(battery_icons_card.into_any_element());
                         }
                         cards.push(fw.into_any_element());
                         cards.push(update.into_any_element());

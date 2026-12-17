@@ -956,16 +956,29 @@ impl Shell {
                     name.push_str(" (スリープ中)");
                 }
                 entries.push(crate::tray::BatteryEntry {
+                    key: d.id.0.clone(),
                     name,
                     percent: b.percent,
                     charging: b.charging,
+                    kind: match d.kind {
+                        DeviceKind::Keyboard => crate::tray::IconKind::Keyboard,
+                        DeviceKind::Mouse => crate::tray::IconKind::Mouse,
+                        DeviceKind::Other => crate::tray::IconKind::Other,
+                    },
+                    show_icon: self.prefs.battery_icons
+                        && !self.prefs.battery_icon_hidden.contains(&d.id.0),
                 });
             }
             for x in &self.xbox {
+                let key = format!("xbox:{}", x.id);
                 entries.push(crate::tray::BatteryEntry {
+                    show_icon: self.prefs.battery_icons
+                        && !self.prefs.battery_icon_hidden.contains(&key),
+                    key,
                     name: format!("{} [{}]", x.name, x.connection),
                     percent: x.percent,
                     charging: x.charging,
+                    kind: crate::tray::IconKind::Controller,
                 });
             }
         }
