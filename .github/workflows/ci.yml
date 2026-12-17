@@ -23,7 +23,7 @@ jobs:
         shell: pwsh
         run: |
           cargo check --workspace --locked 2>&1 | Tee-Object -FilePath check.log
-          exit 
+          exit $LASTEXITCODE
       - name: Upload check log on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -32,7 +32,17 @@ jobs:
           path: check.log
           retention-days: 1
       - name: Test
-        run: cargo test --workspace --locked
+        shell: pwsh
+        run: |
+          cargo test --workspace --locked 2>&1 | Tee-Object -FilePath test.log
+          exit $LASTEXITCODE
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log
+          path: test.log
+          retention-days: 1
       - name: Release build
         run: cargo build --release --locked -p device-hub -p devhub-obs
       - name: Stage Windows distribution
