@@ -1,150 +1,152 @@
-# Device HUB
+# Device HUB (device-hub-logi)
 
-A native Windows configurator for magnetic-switch keyboards, Hall-effect mice, and
-USB DACs — no browser required. Replaces keeping the vendor web configurators
-(`mouse.fit`, `hub.xsyd.top`) open.
+磁気スイッチキーボード・ホール効果マウス・USB DAC・Logicool (Logitech) の
+HID++ 機器を、ブラウザを開かずに設定する Windows 用ネイティブアプリです。
+[GPUI](https://github.com/zed-industries/zed) と Liquid Glass デザインで作られています。
 
-Built with [GPUI](https://github.com/zed-industries/zed) (Zed's GPU UI framework)
-with a Liquid Glass design.
+**これは [pity-zxcv/device-hub](https://github.com/pity-zxcv/device-hub) のフォークです。**
+Logicool (Logitech) 製品向けの機能、電池残量のトレイ表示、アプリ本体の自動更新などを追加しています。
 
-**日本語版は下にあります → [日本語](#日本語)**
-
-[Windows 版のインストール・USB 計測・OBS 配信の使い方](docs/QUICKSTART_JA.md)
+> **重要:** 本アプリは Logicool (Logitech) の公式製品ではありません。Logitech とは提携・承認・後援関係はありません。
+> 「Logicool」「Logitech」「ERGO K860」「MX Ergo」などの名称・商標は各社のものです。
 
 ![Device HUB](docs/screenshot.png)
 
-## Features
+[Windows 版のインストール・USB 計測・OBS 配信の使い方](docs/QUICKSTART_JA.md)
 
-- **Mouse** — DPI stages, polling rate, button remapping (keyboard keys,
-  shortcuts, media keys, macros), Hall-effect button calibration, Rapid Trigger
-  sensitivity, trigger position, sleep settings, battery display.
-- **Magnetic keyboard** — keymap with onboard layers, per-key actuation /
-  rapid-trigger / release points, deadzones, lighting, advanced keys
-  (DKS/MPT/MT/TGL/SOCD/RS), macros, live travel-depth display, calibration.
-- **USB DAC** — parametric EQ editing.
-- **Process automation** — apply saved profiles when a specific app becomes
-  foreground, with automatic restore on leave (multi-device profiles supported).
-- **OBS overlay plugin** (`devhub_obs.dll`) — live key/button press-depth source
-  that works **fully standalone**: it opens the device itself and every display
-  option is configurable from OBS source properties (see `docs/OBS_OVERLAY.md`).
-- **Import/export** of settings and profiles, undo, presets, command palette,
-  firmware update notifications.
+## このフォークで追加・変更した点
 
-### Verified devices
+- **Logicool HID++ 対応** — ERGO K860 と MX Ergo のキー / ボタン割り当ての変更、F-lock の扱い、電池残量の読み取り。
+- **プリセットの上書き** — 保存済みのプロファイル / プリセットを上書き更新できるようになりました。
+- **デバイスを選んでプロファイルを適用** — プロファイルの適用対象デバイスを複数から選べます。
+- **プロセス連動の自動化** — 指定したアプリが前面の間だけプロファイルを適用し、離れたら元の状態に戻します (複数デバイス対応)。
+- **電池残量のトレイ表示** — タスクトレイのアイコンに各デバイスの電池残量を表示します。Logicool の HID++ 機器に加え、
+  Xbox コントローラー (USB / Bluetooth / Xbox ワイヤレス アダプター) の電池残量も Windows.Gaming.Input から取得します。
+  残量が 15% 未満のデバイスはメニューとツールチップで警告表示になります。表示の ON/OFF はアプリ設定から変更できます。
+- **アプリ本体の自動更新** — GitHub Releases から最新版を取得し、minisign 署名を検証してから実行ファイルを置き換えます。
+  設定の「このアプリについて」またはトレイメニューの「更新を確認」から手動確認でき、起動時にも新しい版がある場合だけ静かに通知します。
+- **スリープ復帰の高速化** — Windows の電源復帰イベントを検知して、その場で HID++ 機器の起床検知と設定の復元を実行します。
+  復帰後、ポインタ速度が元に戻るまでの時間が短くなります。
 
-| Device | Notes |
+## 主な機能
+
+### マウス・キーボード・DAC
+
+- **マウス** — DPI ステージ、ポーリングレート、ボタン割り当て (キーボードキー / ショートカット / メディアキー / マクロ)、
+  ホール効果ボタンの校正、Rapid Trigger、トリガー位置、スリープ設定、電池表示。
+- **磁気キーボード** — オンボードレイヤー付きキーマップ、キーごとの作動点 / ラピッドトリガー / リリースポイント、
+  デッドゾーン、ライティング、高度キー (DKS / MPT / MT / TGL / SOCD / RS)、マクロ、押下深さのライブ表示、校正。
+- **USB DAC** — パラメトリック EQ の編集。
+- **Logicool HID++** — ERGO K860 / MX Ergo のキー・ボタン割り当て、F-lock、電池残量。
+- **プロセス連動** — 指定したアプリが前面の間プロファイルを適用し、離れたら自動で元に戻します (複数デバイス対応)。
+- **OBS オーバーレイプラグイン** (`devhub_obs.dll`) — キー / ボタンの押下深さをライブ表示する単体動作のソース。
+  表示オプションはすべて OBS のソースプロパティから設定できます (`docs/OBS_OVERLAY.md`)。
+- **その他** — 設定・プロファイルのインポート / エクスポート、元に戻す / やり直し、プリセット、コマンドパレット、
+  ファームウェア更新通知。
+
+### 動作確認済みのデバイス
+
+| デバイス | 備考 |
 | --- | --- |
-| HTS Plus Pro (wired + 2.4GHz dongle) | All settings incl. Rapid Trigger |
-| SU66 Max (Keebforce/Everglide) | Keymap, per-key perf, lighting, macros, live travel |
-| TP55 USB DAC | Parametric EQ |
+| HTS Plus Pro (有線 + 2.4GHz ドングル) | Rapid Trigger を含む全設定 |
+| SU66 Max (Keebforce / Everglide) | キーマップ・キーごとの性能・ライティング・マクロ・押下深さライブ表示 |
+| TP55 USB DAC | パラメトリック EQ |
+| Logicool ERGO K860 / MX Ergo | HID++ キー・ボタン割り当て、F-lock、電池残量 |
+| Xbox コントローラー | 電池残量の表示 (USB / Bluetooth / ワイヤレスアダプター) |
 
-Other models using the same protocols (mouse.fit report-8/EEPROM, xsyd) are
-detected automatically by capability, not by device name.
+mouse.fit の report-8 / EEPROM、xsyd など同じプロトコルを使う他の機種も、デバイス名ではなく機能 (caps) で自動検出します。
 
-## Requirements
+## インストールと更新
 
-- Windows 10/11 (x64)
-- Rust 1.95.0 (pinned in `rust-toolchain.toml`)
+### はじめてインストールする
 
-## Build & run
+[GitHub Releases](https://github.com/TobuHituzi/device-hub-logi/releases) から最新の
+`device-hub-<バージョン>-windows-x64.zip` をダウンロードし、好きなフォルダに展開して
+`device-hub.exe` を起動してください。インストーラーは不要です。
+
+OBS プラグイン (`devhub_obs`) を使う場合は、zip に含まれる `devhub_obs` フォルダを
+`%ProgramData%\obs-studio\plugins\` にコピーして OBS を再起動します。
+
+### 2 回目以降の更新 (自動更新)
+
+一度手動でインストールすれば、その後はアプリ内から更新できます。
+
+1. 起動時に新しいバージョンを静かに確認します (新しい版がある場合だけ通知)。
+2. 設定の「このアプリについて」カード、またはトレイメニューの「更新を確認」から手動でも確認できます。
+3. 「更新する」を選ぶと、GitHub Releases から `device-hub-<バージョン>.exe` と署名ファイルをダウンロードし、
+   minisign 署名を検証してから実行ファイルを置き換えて再起動します。
+4. 古い実行ファイルは次回起動時に自動で削除されます。
+
+更新の確認を起動時に自動で行うかどうかは、アプリ設定の「アプリの更新」から切り替えられます。
+配布物はすべてリリースワークフローで minisign 署名され、公開鍵はアプリに埋め込まれています。
+
+## 必要環境
+
+- Windows 10 / 11 (x64)
+- Rust 1.95.0 (`rust-toolchain.toml` で固定)
+
+## ビルドと実行
 
 ```sh
-cargo run --release -p device-hub      # real devices (falls back to demo if none)
-DEVHUB_DEMO=1 cargo run -p device-hub  # demo mode, no device needed
-cargo clippy --workspace
+cargo run --release -p device-hub      # 実機 (見つからなければデモにフォールバック)
+DEVHUB_DEMO=1 cargo run -p device-hub  # デモモード (実機不要)
 cargo test --workspace
+cargo clippy --workspace
 ```
 
-`device-hub.exe` is a single portable binary — fonts and the icon are embedded;
-settings live in `%APPDATA%\DeviceHub\`.
+`device-hub.exe` はフォントとアイコンを埋め込んだ単体のポータブル実行ファイルです。
+設定は `%APPDATA%\DeviceHub\` に保存されます。
 
-### OBS plugin
+### リリース用パッケージの作成
 
-```sh
-cargo build --release -p devhub-obs
-```
-
-Copy `target/release/devhub_obs.dll` to
-`%ProgramData%\obs-studio\plugins\devhub_obs\bin\64bit\` and the locale files in
-`crates/devhub-obs/data/locale/` to `...\devhub_obs\data\locale\`, then restart
-OBS and add a "Device HUB Live" source. The plugin does not need the app.
-
-To stage a Windows release with its license files, run these commands in PowerShell:
+PowerShell で次を実行します。
 
 ```powershell
 cargo build --release --locked -p device-hub -p devhub-obs
 ./scripts/package-windows.ps1
 ```
 
-Archive the contents of `dist/` for the full release or the contents of
-`dist/devhub_obs/` for the standalone OBS plugin.
+`dist/` に `device-hub.exe`、OBS プラグイン、ライセンス / ドキュメント類が配置されます。
+`v<バージョン>` タグを push すると `.github/workflows/release.yml` が署名付きリリースを作成します。
 
-## Repository layout
-
-```
-crates/devhub-core    contract: capabilities, device model, backend traits, registry, demo backend
-crates/devhub-hid     Windows HID drivers (mouse.fit report-8/EEPROM, xsyd)
-crates/device-hub     GPUI frontend (Liquid Glass)
-crates/devhub-obs     OBS source plugin + CPU renderer
-crates/devhub-polling shared USBPcap polling-rate meter (app + OBS)
-crates/devhub-update  firmware update notifications
-vendor/               gpui-pre / gpui-pre-windows with GPU backdrop patch
-docs/                 protocol notes, frontend structure, OBS overlay, add-device guide
-```
-
-## Notes
-
-- Do **not** use the vendor web configurator at the same time — they compete for
-  the same HID endpoints.
-- Rapid Trigger and similar settings write to the device's EEPROM. This is a
-  personal project; use at your own risk.
-- See `AGENTS.md` / `docs/` for architecture details and how to add a device.
-
-Protocol notes and test captures are kept in [docs/PROTOCOL_NOTES.md](docs/PROTOCOL_NOTES.md) and
-[crates/devhub-hid/fixtures](crates/devhub-hid/fixtures). Vendor web bundles are not part of the source distribution.
-
-## License
-
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
-[MIT license](LICENSE-MIT) at your option.
-
-Bundled fonts (Geist, IBM Plex Sans JP, Zen Maru Gothic) are under the SIL
-Open Font License — see `THIRD_PARTY_NOTICES.md`. `vendor/` contains a patched
-GPUI (Apache-2.0, © Zed Industries).
-
-Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion shall be dual-licensed as above, without additional terms.
-
----
-
-## 日本語
-
-磁気スイッチキーボード・ホール効果マウス・USB DAC を、ブラウザを開かずに設定する
-Windows 用ネイティブアプリです (公式 Web 設定ツール `mouse.fit` / `hub.xsyd.top` の代わり)。
-UI は GPUI + Liquid Glass デザイン。
-
-### 主な機能
-
-- **マウス** — DPI・ポーリング・ボタン割り当て (キー/ショートカット/メディア/マクロ)・
-  磁気ボタン校正・Rapid Trigger・トリガー位置・スリープ・電池表示
-- **磁気キーボード** — オンボードレイヤー付きキーマップ・キーごとの AP/RT/リセット・
-  デッドゾーン・ライティング・高度キー (DKS/MPT/MT/TGL/SOCD/RS)・マクロ・押下深さライブ表示
-- **USB DAC** — パラメトリック EQ
-- **プロセス連動** — 指定アプリが前面になったらプロファイルを適用、離れたら復帰 (複数デバイス対応)
-- **OBS プラグイン** — 押下深さのライブソース。アプリ無しで単体動作し、設定は OBS プロパティで完結
-- 設定・プロファイルのインポート/エクスポート、元に戻す、プリセット、コマンドパレット
-
-### 動作確認デバイス
-
-HTS Plus Pro (有線+ドングル) · SU66 Max · TP55 USB DAC
-(同プロトコルの他機種も caps ベースで自動検出)
-
-### ビルド
+### OBS プラグインを単体でビルドする
 
 ```sh
-cargo run --release -p device-hub
+cargo build --release -p devhub-obs
 ```
 
-`device-hub.exe` はフォント・アイコン埋め込みの単体バイナリです。設定は `%APPDATA%\DeviceHub\`。
+`target/release/devhub_obs.dll` を `%ProgramData%\obs-studio\plugins\devhub_obs\bin\64bit\` に、
+`crates/devhub-obs/data/locale/` のファイルを `...\devhub_obs\data\locale\` にコピーして OBS を再起動し、
+「Device HUB Live」ソースを追加します。プラグインはアプリ本体なしで動作します。
 
-詳細は `docs/` と `AGENTS.md` を参照してください。
+## リポジトリ構成
+
+```
+crates/devhub-core    契約 (capabilities・デバイスモデル・バックエンド trait・レジストリ・デモ)
+crates/devhub-hid     Windows HID ドライバ (mouse.fit report-8/EEPROM・xsyd・ATK・HID++)
+crates/device-hub     GPUI フロントエンド (Liquid Glass)
+crates/devhub-obs     OBS ソースプラグイン + CPU レンダラー
+crates/devhub-polling USBPcap ポーリングレート計測 (アプリ / OBS 共通)
+crates/devhub-update  ファームウェア更新通知とアプリ本体の自動更新 (GitHub Releases + minisign)
+vendor/               GPU 背景パッチを当てた gpui-pre / gpui-pre-windows
+docs/                 プロトコルメモ・フロントエンド構成・OBS オーバーレイ・デバイス追加手順
+```
+
+## 注意事項
+
+- ベンダーの Web 設定ツール (`mouse.fit` / `hub.xsyd.top`) を開いたまま実機を操作しないでください。HID を取り合います。
+- Rapid Trigger などの設定はデバイスの EEPROM に書き込まれます。個人製作のツールなので自己責任で使用してください。
+- Logicool 製品の設定の中には、デバイスやファームウェアによって書き込めないものがあります。
+- 詳しい構成やデバイスの追加方法は `AGENTS.md` と `docs/` を参照してください。
+
+プロトコルメモと検証用キャプチャは [docs/PROTOCOL_NOTES.md](docs/PROTOCOL_NOTES.md) と
+[crates/devhub-hid/fixtures](crates/devhub-hid/fixtures) にあります。ベンダーの Web 配布物はソースに含まれません。
+
+## ライセンス
+
+[Apache License, Version 2.0](LICENSE-APACHE) または [MIT license](LICENSE-MIT) のいずれかを選択して利用できます。
+
+同梱フォント (Geist、IBM Plex Sans JP、Zen Maru Gothic) は SIL Open Font License に従います (`THIRD_PARTY_NOTICES.md`)。
+`vendor/` にはパッチを当てた GPUI (Apache-2.0、© Zed Industries) が含まれます。
+
+特段の記載がない限り、本リポジトリへ投稿された貢献は上記のデュアルライセンスに従うものとします。
