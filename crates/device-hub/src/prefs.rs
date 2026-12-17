@@ -44,6 +44,12 @@ pub struct Prefs {
     /// タスクトレイに電池残量を表示する (既定は ON)。
     #[serde(default = "default_true")]
     pub battery_tray: bool,
+    /// デバイスごとの残量アイコンを表示するマスタードグル (既定は ON)。
+    #[serde(default = "default_true")]
+    pub battery_icons: bool,
+    /// 残量アイコンを非表示にするデバイスキーのリスト。
+    #[serde(default)]
+    pub battery_icon_hidden: Vec<String>,
     /// 起動時にアプリ本体の更新を確認する (既定は ON)。
     #[serde(default = "default_true")]
     pub auto_update_check: bool,

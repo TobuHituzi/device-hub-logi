@@ -11,8 +11,10 @@
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use std::time::Duration;
 
-/// 電池残量の更新間隔 (秒)。
+/// 電池残量の通常ポーリング間隔 (秒)。
 pub const POLL_EVERY: Duration = Duration::from_secs(60);
+/// コントローラー未接続時・接続直後の高速ポーリング間隔 (秒)。
+pub const POLL_FAST: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XboxBattery {
@@ -46,11 +48,28 @@ fn poll_loop(tx: UnboundedSender<Vec<XboxBattery>>) {
         // WinRT の呼び出しにはスレッドの COM 初期化が要る。既に初期化済みの
         // 場合は失敗するが、そのまま WinRT を使えるので無視する。
         let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        let mut last_count = 0;
+        let mut fast_ticks = 12; // 起動直後は 5秒間隔で 12回 (約1分) 高速ポーリング
         loop {
-            if tx.unbounded_send(poll_batteries()).is_err() {
+            let list = poll_batteries();
+            let count = list.len();
+            let changed = count != last_count;
+            last_count = count;
+            if changed {
+                fast_ticks = 12; // 接続状態が変わったら再度高速ポーリング 1分間
+            }
+            if tx.unbounded_send(list).is_err() {
                 break;
             }
-            std::thread::sleep(POLL_EVERY);
+            let interval = if count == 0 || fast_ticks > 0 {
+                if fast_ticks > 0 {
+                    fast_ticks -= 1;
+                }
+                POLL_FAST
+            } else {
+                POLL_EVERY
+            };
+            std::thread::sleep(interval);
         }
         if initialized {
             unsafe { RoUninitialize() };
