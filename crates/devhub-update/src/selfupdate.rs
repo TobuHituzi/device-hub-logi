@@ -429,7 +429,7 @@ mod tests {
         let extra = minisign::sign(
             None,
             &key.sk,
-            b"exe",
+            &b"exe"[..],
             Some(&format!("file:{} version:0.4.0 extra", asset_name("0.4.0"))),
             None,
         )
