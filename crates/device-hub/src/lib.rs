@@ -32,5 +32,6 @@ pub mod store;
 pub mod theme;
 pub mod tray;
 pub mod ui;
+pub mod updater;
 pub mod wallpaper;
 pub mod xbox;

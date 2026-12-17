@@ -1,0 +1,135 @@
+name: release
+
+# v<version> タグの push で署名付きリリースを作る。
+# - crates/device-hub/Cargo.toml の version とタグが一致しなければ失敗する。
+# - 配布物: 自動更新用の単体 exe と、手動インストール用の zip (OBS プラグイン込み)。
+# - それぞれ .minisig (minisign レガシー形式、trusted comment は file:<asset> version:<version>)
+#   と .sha256 を添付する。
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+      - name: Resolve version (tag must match Cargo.toml)
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::タグ '$GITHUB_REF_NAME' は vX.Y.Z 形式ではありません"
+            exit 1
+          fi
+          cargo_version=$(grep -m1 '^version = ' crates/device-hub/Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')
+          if [ "$version" != "$cargo_version" ]; then
+            echo "::error::タグのバージョン $version と crates/device-hub/Cargo.toml の $cargo_version が一致しません"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build release
+        run: cargo build --release --locked -p device-hub -p devhub-obs
+      - name: Stage assets
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/package-windows.ps1 -OutputDirectory dist/install
+          Copy-Item -LiteralPath target/release/device-hub.exe -Destination "dist/device-hub-${env:VERSION}.exe"
+          Compress-Archive -Path dist/install/* -DestinationPath "dist/device-hub-${env:VERSION}-windows-x64.zip" -Force
+          foreach ($file in @("device-hub-${env:VERSION}.exe", "device-hub-${env:VERSION}-windows-x64.zip")) {
+            $hash = (Get-FileHash -LiteralPath "dist/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "${hash}  $file" | Out-File -Encoding ascii -NoNewline -FilePath "dist/$file.sha256"
+          }
+      - name: Install minisign
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'minisign.zip'
+          Invoke-WebRequest -Uri 'https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip' -OutFile $zip
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne 'c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9') {
+            throw "minisign zip checksum mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath 'target/minisign' -Force
+      - name: Sign assets
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
+            echo "::error::MINISIGN_SECRET_KEY が設定されていません"
+            exit 1
+          fi
+          keyfile="target/minisign.key"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$keyfile"
+          chmod 600 "$keyfile"
+          minisign="target/minisign/minisign-win64/x86_64/minisign.exe"
+          for file in "device-hub-${VERSION}.exe" "device-hub-${VERSION}-windows-x64.zip"; do
+            "$minisign" -S -l -W -s "$keyfile" -m "dist/$file" -x "dist/$file.minisig" -t "file:$file version:$VERSION"
+          done
+          rm -f "$keyfile"
+      - name: Verify signatures
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          minisign="target/minisign/minisign-win64/x86_64/minisign.exe"
+          pubkey="RWTGUARYNH//0jsig7zR8A2XB3A2VnsZ56HJ4ht+EHRfHml7jDMjyxlt"
+          for file in "device-hub-${VERSION}.exe" "device-hub-${VERSION}-windows-x64.zip"; do
+            "$minisign" -V -x "dist/$file.minisig" -P "$pubkey" -m "dist/$file"
+            grep -Fxq "trusted comment: file:$file version:$VERSION" "dist/$file.minisig"
+          done
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          notes="dist/release-notes-v${VERSION}.md"
+          cat > "$notes" <<EOF
+          # Device HUB ${VERSION}
+
+          Device HUB (device-hub-logi) のリリースです。
+
+          ## インストール
+
+          - はじめて入れる場合: \`device-hub-${VERSION}-windows-x64.zip\` を展開して \`device-hub.exe\` を起動します。
+            OBS プラグイン (\`devhub_obs\`) が必要なら zip 内の \`devhub_obs\` フォルダを
+            \`%ProgramData%\obs-studio\plugins\\\` にコピーしてください。
+          - すでにアプリを入れている場合: 設定の「このアプリについて」またはトレイメニューの
+            「更新を確認」から自動更新できます (\`device-hub-${VERSION}.exe\` を取得し、minisign 署名を検証してから置き換えます)。
+
+          配布物はすべて minisign で署名されています。
+          EOF
+          assets=(
+            "dist/device-hub-${VERSION}.exe"
+            "dist/device-hub-${VERSION}.exe.minisig"
+            "dist/device-hub-${VERSION}.exe.sha256"
+            "dist/device-hub-${VERSION}-windows-x64.zip"
+            "dist/device-hub-${VERSION}-windows-x64.zip.minisig"
+            "dist/device-hub-${VERSION}-windows-x64.zip.sha256"
+          )
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          elif git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            gh release create "$tag" "${assets[@]}" --title "Device HUB ${VERSION}" --notes-file "$notes" --verify-tag
+          else
+            gh release create "$tag" "${assets[@]}" --title "Device HUB ${VERSION}" --notes-file "$notes" --target "${GITHUB_SHA}"
+          fi

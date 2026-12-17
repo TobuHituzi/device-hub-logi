@@ -8,3 +8,8 @@ description = "Firmware update check for Device HUB (mouse.fit / Sparklink feeds
 devhub-core = { path = "../devhub-core" }
 ureq = { version = "2", features = ["json", "native-tls"] }
 serde_json = "1"
+minisign-verify = "0.2.5"
+
+[dev-dependencies]
+# 署名検証の単体テストで一時的な鍵ペアを作って署名する (配布物には含めない)。
+minisign = { version = "0.7.9", default-features = false }

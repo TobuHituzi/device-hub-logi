@@ -34,6 +34,10 @@ fn main() {
             }
         }
     }
+    // 前回の自動更新で残した旧実行ファイル (.old) をバックグラウンドで片付ける。
+    // 更新直後は旧プロセスの終了待ちで消せないことがあるため少し再試行する。
+    std::thread::spawn(devhub_update::selfupdate::cleanup_old_exe_retry);
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {

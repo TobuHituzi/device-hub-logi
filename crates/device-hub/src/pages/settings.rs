@@ -359,6 +359,79 @@ impl Shell {
                 )),
         );
 
+        let upd_state = self.update_phase.clone();
+        let upd_status = match &upd_state {
+            crate::updater::UpdatePhase::Idle => {
+                "起動時に新しいバージョンを確認します".to_string()
+            }
+            crate::updater::UpdatePhase::Checking => "確認中…".to_string(),
+            crate::updater::UpdatePhase::Newer(info) => {
+                format!("新しいバージョン v{} が利用可能です", info.version)
+            }
+            crate::updater::UpdatePhase::UpToDate(v) => format!("最新版です (v{v})"),
+            crate::updater::UpdatePhase::Error(e) => format!("確認に失敗しました: {e}"),
+            crate::updater::UpdatePhase::Downloading(info) => {
+                format!("v{} をダウンロード中…", info.version)
+            }
+            crate::updater::UpdatePhase::Installing(info) => {
+                format!("v{} を適用中…", info.version)
+            }
+        };
+        let upd_busy = upd_state.busy();
+        let mut upd_actions = div().flex().gap(px(6.));
+        upd_actions = upd_actions.child(ui::button(
+            "update-check",
+            "更新を確認",
+            Some("refresh-cw"),
+            Btn::Glass,
+            cx,
+            move |this, _, cx| {
+                if !upd_busy {
+                    this.check_update(true, cx);
+                }
+            },
+        ));
+        if let crate::updater::UpdatePhase::Newer(_) = &upd_state {
+            upd_actions = upd_actions.child(ui::button(
+                "update-install",
+                "更新する",
+                Some("download"),
+                Btn::Primary,
+                cx,
+                |this, _, cx| {
+                    this.install_update(cx);
+                },
+            ));
+        }
+        let update = ui::card_titled("アプリの更新", "refresh-cw", None).child(
+            ui::body()
+                .pb(px(12.))
+                .child(ui::row_first(
+                    &format!("現在のバージョン v{}", crate::updater::CURRENT_VERSION),
+                    Some(&upd_status),
+                    upd_actions,
+                ))
+                .child(ui::row(
+                    "起動時に更新を確認",
+                    Some("新しいバージョンがあるときだけ静かに通知します"),
+                    ui::toggle(
+                        "auto-update-check",
+                        self.prefs.auto_update_check,
+                        cx,
+                        |this, on, cx| {
+                            this.prefs.auto_update_check = on;
+                            this.prefs.save();
+                            cx.notify();
+                        },
+                    ),
+                ))
+                .child(ui::row(
+                    "仕組み",
+                    Some("GitHub Releases から取得し、minisign 署名を検証してから実行ファイルを置き換えて再起動します。OBS プラグインは手動で更新してください"),
+                    ui::faint("署名検証あり"),
+                )),
+        );
+
         let about = ui::card_titled("このアプリについて", "info", None).child(
             ui::body()
                 .pb(px(14.))
@@ -392,6 +465,7 @@ impl Shell {
                             cards.push(startup.into_any_element());
                         }
                         cards.push(fw.into_any_element());
+                        cards.push(update.into_any_element());
                         cards.push(about.into_any_element());
                         cards
                     })),

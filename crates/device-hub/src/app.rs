@@ -17,6 +17,7 @@ use crate::store::{Hub, Msg};
 use crate::{glass, motion, theme, ui, wallpaper};
 use devhub_core::*;
 use futures::StreamExt;
+use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::prelude::*;
@@ -395,6 +396,10 @@ pub struct Shell {
     tray: Option<crate::tray::Tray>,
     /// Xbox コントローラーの電池残量 (xbox.rs のスレッドが 60 秒ごとに更新)。
     xbox: Vec<crate::xbox::XboxBattery>,
+    /// アプリ本体の更新状態 (設定 > このアプリについて に表示)。
+    pub update_phase: crate::updater::UpdatePhase,
+    /// 更新処理スレッドへの送信チャネル。
+    pub(crate) upd_tx: UnboundedSender<crate::updater::UpdateMsg>,
     /// ウィンドウをトレイに格納中か (起動時格納で立て、トレイの「開く」で下ろす)。
     in_tray: bool,
     /// 自窓の HWND — 最小化/背面中にワーキングセットを OS へ返すために使う。
@@ -474,6 +479,7 @@ impl Shell {
         theme::set_motion(prefs.motion);
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Msg>();
+        let (upd_tx, mut upd_rx) = crate::updater::channel();
         let (backend, _) = crate::store::connect_backend();
         let mut hub = Hub::new(backend, tx);
         hub.fw_enabled = prefs.fw_check;
@@ -503,6 +509,19 @@ impl Shell {
         })
         .detach();
 
+        // 更新処理 (チェック / ダウンロード / 適用) の結果を受け取る。
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            while let Some(msg) = upd_rx.next().await {
+                let alive = this
+                    .update(cx, |this, cx| this.on_update_msg(msg, cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // Xbox コントローラーの電池残量 (60 秒ごと・専用スレッド)。
         if let Some(mut xrx) = crate::xbox::start() {
             cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
@@ -522,20 +541,18 @@ impl Shell {
             .detach();
         }
 
-        // 定期: 列挙 (2 秒)、HID++ の起床検知 (6 秒)、バッテリー (30 秒)。
+        // 定期: 列挙 (2 秒)、HID++ の起床検知 (2 秒へ短縮、旧 6 秒)、バッテリー (30 秒)。
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let mut ticks = 0u32;
             loop {
                 cx.background_executor()
-                    .timer(crate::store::SCAN_EVERY)
+                    .timer(Duration::from_secs(2))
                     .await;
                 ticks += 1;
                 let alive = this
                     .update(cx, |this, _cx| {
                         this.hub.scan();
-                        if ticks.is_multiple_of(3) {
-                            this.hub.poll_wake();
-                        }
+                        this.hub.poll_wake();
                         if ticks.is_multiple_of(15) {
                             this.hub.poll_battery();
                         }
@@ -724,6 +741,8 @@ impl Shell {
             toast_timer: false,
             tray: None,
             xbox: Vec::new(),
+            update_phase: crate::updater::UpdatePhase::Idle,
+            upd_tx,
             in_tray: false,
             #[cfg(windows)]
             hwnd: window_hwnd(window),
@@ -765,6 +784,10 @@ impl Shell {
                 });
             })
             .detach();
+        }
+        // 起動時の更新確認 (新しい版があるときだけ静かに通知する)。
+        if shell.prefs.auto_update_check {
+            shell.check_update(false, cx);
         }
         shell
     }
@@ -960,6 +983,7 @@ impl Shell {
                 #[cfg(windows)]
                 crate::tray::show_window(self.hwnd);
                 self.go(Route::Settings, cx);
+                self.check_update(true, cx);
                 cx.notify();
             }
         }

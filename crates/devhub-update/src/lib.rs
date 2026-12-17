@@ -7,7 +7,10 @@
 //! 返すだけ — アプリ側は失敗を無視してよい。
 
 use devhub_core::model::FirmwareFeed;
+use std::io::Read;
 use std::time::Duration;
+
+pub mod selfupdate;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const SPARKLINK_API: &str = "https://api.sparklinkplayjoy.com/api/v1/getKeyboardFirmware";
@@ -65,7 +68,7 @@ pub fn check(
 
 /// `a.b.c` 形式の版比較 — `dist > cur` のときだけ true。
 /// 両方とも数値の点列に parse できなければ比較不能 → 新しいとは扱わない。
-fn version_newer(dist: &str, cur: &str) -> bool {
+pub(crate) fn version_newer(dist: &str, cur: &str) -> bool {
     fn parse(s: &str) -> Option<Vec<u32>> {
         s.trim_start_matches(['v', 'V'])
             .split('.')
