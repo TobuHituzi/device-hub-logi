@@ -14,6 +14,7 @@
 //! (OBS プラグインは OBS が読み込んでいるため、アプリからは触らない)。
 
 use crate::{version_newer, UpdateError};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
