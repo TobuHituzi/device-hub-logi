@@ -24,6 +24,13 @@
 //! - 電池: `0x1000` (BATTERY_STATUS)
 //!
 //! ボタン/キーの割り当て変更 (`0x1B04` REPROG CONTROLS V4) も実装済み。
+//!
+//! 起床の即時復元: `0x1D4B` (WIRELESS_DEVICE_STATUS) の function 0 通知と、
+//! レシーバーの `0x41` (wireless link established、short レポート) を
+//! 通知リスナーで拾い、開き直し・全読み直しを待たずに保存済みの
+//! ポインタ速度と Fロック固定を直接書き戻す。全読み直しは
+//! `HubEvent::Woke` 経由で後段に非同期で行い、2 秒ポーリングと
+//! PC 復帰イベントは通知が届かない場合の保険として残す。
 
 use devhub_core::backend::*;
 use devhub_core::model::*;
@@ -41,6 +48,7 @@ pub const F_DEVICE_FW_VERSION: u16 = 0x0003;
 pub const F_DEVICE_NAME: u16 = 0x0005;
 pub const F_BATTERY_STATUS: u16 = 0x1000;
 pub const F_REPROG_CONTROLS_V4: u16 = 0x1B04;
+pub const F_WIRELESS_DEVICE_STATUS: u16 = 0x1D4B;
 pub const F_POINTER_SPEED: u16 = 0x2205;
 pub const F_FN_INVERSION: u16 = 0x40A0;
 pub const F_K375S_FN_INVERSION: u16 = 0x40A3;
@@ -541,9 +549,13 @@ pub struct HidppDriver {
     key_assign: Mutex<HashMap<u16, i64>>,
     /// divert イベントの受信キュー (リスナースレッドが詰める)。
     events: Arc<Mutex<VecDeque<DivertEvent>>>,
+    /// 起床通知の即時復元の共有状態 (保存済みポインタ速度など)。
+    wake: Arc<WakeShared>,
     /// リスナースレッドの停止フラグとハンドル (Drop で止める)。
+    /// long コレクション用と short コレクション (0x41 専用) 用の 2 本。
     listener_stop: Arc<AtomicBool>,
     listener: Option<std::thread::JoinHandle<()>>,
+    short_listener: Option<std::thread::JoinHandle<()>>,
     /// Fロック固定の共有状態と監視スレッド (Drop で止める)。
     fn_pin: Arc<FnPin>,
     watchdog_stop: Arc<AtomicBool>,
@@ -567,17 +579,96 @@ fn pin_action(enabled: bool, target: bool, current: bool) -> Option<bool> {
     }
 }
 
-/// divert イベントの受信スレッド。要求用のハンドルとは別のハンドルで
+/// 起床通知を受けたときの即時復元の共有状態 (リスナースレッドと
+/// ドライバが触る)。
+struct WakeShared {
+    session: Arc<Session>,
+    /// 最後に読めた/適用したポインタ速度。スリープで既定に戻るため、
+    /// 起床通知の直後に開き直し・全読み直しを待たず直接書き戻す。
+    pointer_speed: Mutex<Option<f32>>,
+    fn_pin: Arc<FnPin>,
+    /// 即時復元の後に呼ぶ通知 (ストア側の非同期フルリロード用)。
+    on_woke: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 直近の起床処理時刻 (0x41 と 0x1D4B の二重発火を 1 回に寄せる)。
+    last_wake: Mutex<Option<std::time::Instant>>,
+}
+
+impl WakeShared {
+    fn remember_pointer_speed(&self, v: f32) {
+        *self.pointer_speed.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
+    }
+
+    /// 起床通知 1 件分。保存済みの揮発性設定を直接書き戻してから
+    /// `on_woke` で知らせる (全読み直しは後段で非同期に)。
+    /// デバウンス内の再通知では何もしない。
+    fn handle_wake(&self) {
+        {
+            let mut last = self.last_wake.lock().unwrap_or_else(|p| p.into_inner());
+            let now = std::time::Instant::now();
+            if last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(1000))
+            {
+                return;
+            }
+            *last = Some(now);
+        }
+        if let Some(v) = *self
+            .pointer_speed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            let _ = self.session.set_pointer_speed(v);
+        }
+        if self.fn_pin.enabled.load(Ordering::Relaxed) {
+            // Fロック固定: 固定先へ書き戻す (set_fn_swap は新鮮な
+            // 読み替え書きなので、起床で構造が変わっていても安全)。
+            let _ = self
+                .session
+                .set_fn_swap(self.fn_pin.target.load(Ordering::Relaxed));
+        }
+        if let Some(cb) = &self.on_woke {
+            cb();
+        }
+    }
+}
+
+/// 起床通知フレームか。対象スロットの照合を必ず行う。
+/// - long `0x11`: `0x1D4B` (WIRELESS_DEVICE_STATUS) の function 0 通知
+///   (sw_id 0)。feature index が引けていない (睡眠中に開いた) 場合は
+///   照合できないので false (0x41 とポーリングが保険)。
+/// - short `0x10`: レシーバー通知 `0x41` (wireless link established)。
+///   feature index は不要で、short コレクション側のリスナーで拾う。
+fn is_wake_frame(f: &[u8], slot: u8, status_idx: Option<u8>) -> bool {
+    if f.len() < 4 || f[1] != slot {
+        return false;
+    }
+    match f[0] {
+        0x10 => f[2] == 0x41,
+        0x11 => status_idx == Some(f[2]) && f[3] == 0x00,
+        _ => false,
+    }
+}
+
+/// divert 通知フレームか (`0x1B04` の function 0 通知、sw_id 0)。
+fn is_divert_frame(f: &[u8], slot: u8, reprog_idx: Option<u8>) -> bool {
+    f.len() >= 4 && f[0] == 0x11 && f[1] == slot && reprog_idx == Some(f[2]) && f[3] == 0x00
+}
+
+/// 通知の受信スレッド。要求用のハンドルとは別のハンドルで
 /// 読む (Windows の HID 入力は全ハンドルへ配信されるため、要求の応答を
 /// 奪わない。2026-11-20 の logidiv 実機確認でも、アプリ稼働中に別
-/// ハンドルで通知が読めた)。0x1B04 の function 0 通知
-/// (divertedButtonsEvent: 押下中 CID の u16 リスト) を差分にして
-/// 押下/解放イベントをキューへ積む。
+/// ハンドルで通知が読めた)。
+/// - 起床通知 (0x1D4B function 0 / レシーバー 0x41) は即時復元へ。
+/// - 0x1B04 の function 0 通知 (divertedButtonsEvent: 押下中 CID の
+///   u16 リスト) は差分にして押下/解放イベントをキューへ積む。
+/// short コレクション側は reprog/status の index を None で渡し、
+/// 0x41 だけを拾う。
 fn divert_listener(
     dev: hidapi::HidDevice,
     slot: u8,
-    reprog_idx: u8,
+    reprog_idx: Option<u8>,
+    status_idx: Option<u8>,
     events: Arc<Mutex<VecDeque<DivertEvent>>>,
+    wake: Arc<WakeShared>,
     stop: Arc<AtomicBool>,
 ) {
     let mut prev: Vec<u16> = Vec::new();
@@ -591,7 +682,11 @@ fn divert_listener(
             continue;
         }
         let f = &buf[..n];
-        if f[0] != 0x11 || f[1] != slot || f[2] != reprog_idx || f[3] != 0x00 {
+        if is_wake_frame(f, slot, status_idx) {
+            wake.handle_wake();
+            continue;
+        }
+        if !is_divert_frame(f, slot, reprog_idx) {
             continue;
         }
         let mut now = Vec::new();
@@ -657,6 +752,9 @@ impl Drop for HidppDriver {
         if let Some(h) = self.listener.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.short_listener.take() {
+            let _ = h.join();
+        }
         self.watchdog_stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.watchdog.take() {
             let _ = h.join();
@@ -669,22 +767,34 @@ pub fn open(
     info: DeviceInfo,
     slot: u8,
     listener_dev: Option<hidapi::HidDevice>,
+    short_listener_dev: Option<hidapi::HidDevice>,
+    on_woke: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> HubResult<HidppDriver> {
     // HID++ long レポートは report ID 込みで 20B (他のドライバの 65B と同じ数え方)。
     let ch = Arc::new(Channel::open(dev, 20, 20));
     let session = Arc::new(Session::new(ch, slot));
+    let fn_pin = Arc::new(FnPin {
+        enabled: AtomicBool::new(false),
+        target: AtomicBool::new(false),
+    });
+    let wake = Arc::new(WakeShared {
+        session: session.clone(),
+        pointer_speed: Mutex::new(None),
+        fn_pin: fn_pin.clone(),
+        on_woke,
+        last_wake: Mutex::new(None),
+    });
     let mut drv = HidppDriver {
         session,
         info: Mutex::new(info),
         controls: Vec::new(),
         key_assign: Mutex::new(HashMap::new()),
         events: Arc::new(Mutex::new(VecDeque::new())),
+        wake,
         listener_stop: Arc::new(AtomicBool::new(false)),
         listener: None,
-        fn_pin: Arc::new(FnPin {
-            enabled: AtomicBool::new(false),
-            target: AtomicBool::new(false),
-        }),
+        short_listener: None,
+        fn_pin,
         watchdog_stop: Arc::new(AtomicBool::new(false)),
         watchdog: None,
     };
@@ -722,23 +832,38 @@ pub fn open(
         }
         drv.controls = controls;
     }
-    // divert イベントのリスナーを張る (割り当て先の動作はホスト側が
-    // 実行する)。キーボードの特殊キーと、マウスボタンのキー割り当てが
-    // 対象。リスナー用ハンドルが無い/フィーチャーが無い場合はイベントが
-    // 届かないだけで、他の機能は従来どおり。
+    // 通知リスナーを張る。divert イベント (割り当て先の動作はホスト側が
+    // 実行する。キーボードの特殊キーとマウスボタンのキー割り当てが対象) と
+    // 起床通知 (0x1D4B / 0x41) の両方を拾う。controls が空でも、睡眠中に
+    // 開いて feature index が引けなくても張る — 0x41 は index 不要で、
+    // 起床後の書き戻しはその時点で feature 表を引き直して行える。
+    // リスナー用ハンドルが無い場合は通知が届かないだけで、起床検知は
+    // ポーリング (保険) に落ちる。
     let kind = drv.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
-    if !drv.controls.is_empty() {
-        if let Some(ldev) = listener_dev {
-            if let Ok(map) = drv.session.feature_map() {
-                if let Some(&idx) = map.get(&F_REPROG_CONTROLS_V4) {
-                    let events = drv.events.clone();
-                    let stop = drv.listener_stop.clone();
-                    drv.listener = Some(std::thread::spawn(move || {
-                        divert_listener(ldev, slot, idx, events, stop)
-                    }));
-                }
-            }
-        }
+    let (reprog_idx, status_idx) = match drv.session.feature_map() {
+        Ok(map) => (
+            map.get(&F_REPROG_CONTROLS_V4).copied(),
+            map.get(&F_WIRELESS_DEVICE_STATUS).copied(),
+        ),
+        Err(_) => (None, None),
+    };
+    if let Some(ldev) = listener_dev {
+        let events = drv.events.clone();
+        let stop = drv.listener_stop.clone();
+        let wake = drv.wake.clone();
+        drv.listener = Some(std::thread::spawn(move || {
+            divert_listener(ldev, slot, reprog_idx, status_idx, events, wake, stop)
+        }));
+    }
+    if let Some(sdev) = short_listener_dev {
+        // short コレクション (usage 1) は 0x41 専用。divert と 0x1D4B は
+        // long コレクション側で拾う。
+        let events = drv.events.clone();
+        let stop = drv.listener_stop.clone();
+        let wake = drv.wake.clone();
+        drv.short_listener = Some(std::thread::spawn(move || {
+            divert_listener(sdev, slot, None, None, events, wake, stop)
+        }));
     }
     // Fロック固定の監視スレッド (キーボード + Fn 切替がある場合だけ)。
     // 固定が無効な間は周期が空回りするだけで、デバイスには触らない。
@@ -1025,6 +1150,9 @@ impl DeviceDriver for HidppDriver {
             );
         }
         if let Ok(v) = self.session.pointer_speed() {
+            // 起床通知の即時書き戻し用に覚えておく (読めなかったときは
+            // 前の値を保つ — 睡眠中の部分的な読みで消さない)。
+            self.wake.remember_pointer_speed(v);
             settings.insert("pointer_speed".to_string(), SettingValue::Num(v));
         }
         let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
@@ -1089,7 +1217,14 @@ impl DeviceDriver for HidppDriver {
                     self.fn_pin.enabled.store(on, Ordering::Relaxed);
                     Ok(())
                 }
-                "pointer_speed" => self.session.set_pointer_speed(value.as_num()),
+                "pointer_speed" => {
+                    let v = value.as_num();
+                    let r = self.session.set_pointer_speed(v);
+                    if r.is_ok() {
+                        self.wake.remember_pointer_speed(v);
+                    }
+                    r
+                }
                 _ => {
                     // reprog_{cid:04x} = ボタン・キーの割り当て変更。
                     let cid = id
@@ -1519,5 +1654,101 @@ mod tests {
         *s.features.lock().unwrap() = Some(BTreeMap::from([(F_POINTER_SPEED, 5u8)]));
         ch.mock_reply(&frame(1, 5, SW_ID, &[0x01, 0x80]));
         assert_eq!(s.pointer_speed().unwrap(), 1.5);
+    }
+
+    #[test]
+    fn wake_frame_classification() {
+        // MX Ergo 実測: slot 4、0x1D4B は index 4。
+        let status = Some(4u8);
+        // 0x1D4B function 0 通知 (sw_id 0) は起床。
+        assert!(is_wake_frame(&frame(4, 4, 0x00, &[1]), 4, status));
+        // 別スロット宛ては拾わない。
+        assert!(!is_wake_frame(&frame(3, 4, 0x00, &[1]), 4, status));
+        // 別 feature index (divert 等) の通知は起床ではない。
+        assert!(!is_wake_frame(&frame(4, 5, 0x00, &[1]), 4, status));
+        // function 1 や sw_id 付き (要求への応答) は起床ではない。
+        assert!(!is_wake_frame(&frame(4, 4, 0x10, &[1]), 4, status));
+        assert!(!is_wake_frame(&frame(4, 4, SW_ID, &[1]), 4, status));
+        // index が引けていない (睡眠中に開いた) 場合は照合できない。
+        assert!(!is_wake_frame(&frame(4, 4, 0x00, &[1]), 4, None));
+        // レシーバー 0x41 (short) は index 不要で起床。
+        assert!(is_wake_frame(&[0x10, 4, 0x41, 0x00, 0x00], 4, None));
+        assert!(is_wake_frame(&[0x10, 4, 0x41, 0x00, 0x00], 4, status));
+        // 0x40 (リンク喪失側) と別スロットの 0x41 は拾わない。
+        assert!(!is_wake_frame(&[0x10, 4, 0x40, 0x00, 0x00], 4, None));
+        assert!(!is_wake_frame(&[0x10, 3, 0x41, 0x00, 0x00], 4, None));
+        // divert 通知は起床と混同しない (index が違えば divert 側)。
+        assert!(is_divert_frame(&frame(4, 5, 0x00, &[0, 0x53]), 4, Some(5)));
+        assert!(!is_divert_frame(&frame(4, 4, 0x00, &[1]), 4, Some(5)));
+    }
+
+    #[test]
+    fn wake_writes_saved_pointer_speed_and_fn_pin_directly() {
+        let (s, ch) = mock_session(4);
+        // ポインタ速度 index 13 (MX Ergo 実測) と Fn 切替 index 3 を差し込む。
+        *s.features.lock().unwrap() = Some(BTreeMap::from([
+            (F_POINTER_SPEED, 13u8),
+            (F_K375S_FN_INVERSION, 3u8),
+        ]));
+        let woke_count = Arc::new(Mutex::new(0usize));
+        let counter = woke_count.clone();
+        let wake = WakeShared {
+            session: Arc::new(s),
+            pointer_speed: Mutex::new(Some(1.5)),
+            fn_pin: Arc::new(FnPin {
+                enabled: AtomicBool::new(true),
+                target: AtomicBool::new(true),
+            }),
+            on_woke: Some(Arc::new(move || {
+                *counter.lock().unwrap() += 1;
+            })),
+            last_wake: Mutex::new(None),
+        };
+        let base = ch.mock_sent().len();
+        // 応答: ポインタ速度書き込み → Fn 読み ([00 00 01 01]) → Fn 書き込み。
+        ch.mock_reply(&frame(4, 13, 0x10 | SW_ID, &[]));
+        ch.mock_reply(&frame(4, 3, SW_ID, &[0, 0, 1, 1]));
+        ch.mock_reply(&frame(4, 3, 0x10 | SW_ID, &[0, 1, 1, 1]));
+        wake.handle_wake();
+        let sent = ch.mock_sent();
+        // 開き直し・全読み直しなしで、最初にポインタ速度 1.5 (0x0180) を書く。
+        assert_eq!(
+            &sent[base][..6],
+            &[0x11, 4, 13, 0x10 | SW_ID, 0x01, 0x80]
+        );
+        // 続いて Fロック固定先 (true) へ書き戻す。
+        assert_eq!(
+            &sent[base + 2][..8],
+            &[0x11, 4, 3, 0x10 | SW_ID, 0, 1, 1, 1]
+        );
+        assert_eq!(*woke_count.lock().unwrap(), 1);
+        // デバウンス内の再通知 (0x41 と 0x1D4B の二重発火) は何もしない。
+        wake.handle_wake();
+        assert_eq!(ch.mock_sent().len(), sent.len());
+        assert_eq!(*woke_count.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn wake_without_saved_values_only_notifies() {
+        let (s, ch) = mock_session(4);
+        let woke_count = Arc::new(Mutex::new(0usize));
+        let counter = woke_count.clone();
+        let wake = WakeShared {
+            session: Arc::new(s),
+            pointer_speed: Mutex::new(None),
+            fn_pin: Arc::new(FnPin {
+                enabled: AtomicBool::new(false),
+                target: AtomicBool::new(false),
+            }),
+            on_woke: Some(Arc::new(move || {
+                *counter.lock().unwrap() += 1;
+            })),
+            last_wake: Mutex::new(None),
+        };
+        let base = ch.mock_sent().len();
+        wake.handle_wake();
+        // 保存値が無ければ書き込みはせず、後段リロードの通知だけ出す。
+        assert_eq!(ch.mock_sent().len(), base);
+        assert_eq!(*woke_count.lock().unwrap(), 1);
     }
 }

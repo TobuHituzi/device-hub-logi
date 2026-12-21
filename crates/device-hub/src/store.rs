@@ -150,6 +150,9 @@ enum Job {
     DdStop,
     /// ライブ点灯色ポーリングの ON/OFF (ライティング画面表示中のみ ON)。
     LiveLight(bool),
+    /// 起床通知で起きたことをワーカーへ伝える (asleep 遷移状態の同期。
+    /// 次回ポーリングで二重に「復帰」扱いしないため)。
+    MarkAwake,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -657,6 +660,25 @@ impl Hub {
         }
     }
 
+    /// 起床通知 (HubEvent::Woke): 揮発性設定の即時書き戻しはドライバ側で
+    /// 済んでいる。ここでは asleep を解除し、全設定の読み直しと差分復元
+    /// (冪等な後段保険) を非同期に行う。開き直しはしない。
+    fn on_woke(&mut self, id: &DeviceId) {
+        {
+            let Some(s) = self.sessions.get_mut(id) else {
+                return;
+            };
+            s.info.asleep = false;
+            s.restored = false;
+            s.wake_restore = true;
+            let _ = s.tx.send(Job::MarkAwake);
+        }
+        if let Some(d) = self.devices.iter_mut().find(|d| d.id == *id) {
+            d.asleep = false;
+        }
+        self.reload_inner(id, false);
+    }
+
     pub fn handle(&mut self, msg: Msg) -> Option<(String, bool)> {
         match msg {
             Msg::Scanned { gen, .. } if gen != self.scan_gen => {
@@ -1056,6 +1078,7 @@ impl Hub {
                         }
                     }
                     HubEvent::Info(id, info) => self.on_info(&id, &info),
+                    HubEvent::Woke(id) => self.on_woke(&id),
                     HubEvent::Progress {
                         id,
                         label,
@@ -1440,6 +1463,11 @@ fn worker(
                         }
                         _ => true,
                     }
+                }
+                Job::MarkAwake => {
+                    asleep = Some(false);
+                    fail_streak = 0;
+                    true
                 }
                 Job::LiveLight(on) => {
                     live_lit = on;

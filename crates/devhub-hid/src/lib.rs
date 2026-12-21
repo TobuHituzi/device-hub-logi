@@ -226,15 +226,19 @@ impl HubBackend for RealHub {
                 Ok(d) => d,
                 Err(e) => return Err(HubError::Io(format!("open {}: {e}", spec.name))),
             };
-            // HID++ は divert イベント受信用にもう 1 本開く (失敗しても
-            // イベントが届かないだけで、ドライバ自体は使える)。
-            let listener = if spec.driver == DriverKind::Hidpp {
-                api.open_path(&path).ok()
+            // HID++ は通知受信用にもう 1 本開く (失敗してもイベントが
+            // 届かないだけで、ドライバ自体は使える)。あわせて起床通知
+            // 0x41 が来る short コレクション (usage 1) の兄弟も開く。
+            let (listener, short_listener) = if spec.driver == DriverKind::Hidpp {
+                let long = api.open_path(&path).ok();
+                let short = short_sibling_path(&api, spec.vid, spec.pid, &path)
+                    .and_then(|p| api.open_path(&p).ok());
+                (long, short)
             } else {
-                None
+                (None, None)
             };
             drop(api);
-            let drv = self.make_driver(spec, dev, id, listener)?;
+            let drv = self.make_driver(spec, dev, id, listener, short_listener)?;
             let same = self
                 .paths
                 .lock()
@@ -450,6 +454,7 @@ impl RealHub {
         dev: hidapi::HidDevice,
         id: &DeviceId,
         listener: Option<hidapi::HidDevice>,
+        short_listener: Option<hidapi::HidDevice>,
     ) -> HubResult<Arc<dyn DeviceDriver>> {
         let name = self
             .names
@@ -516,7 +521,21 @@ impl RealHub {
                 {
                     info = pi;
                 }
-                Arc::new(hidpp::open(dev, info, slot, listener)?)
+                // 起床通知の即時復元が済んだら HubEvent::Woke で知らせ、
+                // ストア側が非同期に全読み直しする。
+                let on_woke = events.map(|ev| {
+                    let wid = id.clone();
+                    Arc::new(move || ev(HubEvent::Woke(wid.clone())))
+                        as Arc<dyn Fn() + Send + Sync>
+                });
+                Arc::new(hidpp::open(
+                    dev,
+                    info,
+                    slot,
+                    listener,
+                    short_listener,
+                    on_woke,
+                )?)
             }
             DriverKind::Unsupported => {
                 return Err(HubError::NotImplemented("このデバイスのドライバ"))
@@ -572,6 +591,48 @@ fn known_spec(vid: u16, pid: u16) -> Option<&'static registry::KnownDevice> {
         .find(|k| k.vid == vid && k.pid == pid && k.vid != 0xFFFF)
 }
 
+/// HID path の正規化: コレクション番号 (col01/col02) を落として、
+/// 同一インターフェースの short/long 兄弟か比べられる形にする。
+fn normalize_hid_path(p: &str) -> String {
+    p.to_ascii_lowercase()
+        .replace("col01", "col")
+        .replace("col02", "col")
+}
+
+/// HID++ レシーバーの short コレクション (usage_page 0xFF00, usage 1) の
+/// パス。起床通知 0x41 はこちらに来る。同一レシーバーの兄弟
+/// (正規化パス一致) を優先し、候補が 1 つだけならそれを使う。
+/// 同型レシーバーが複数あって特定できない場合は開かない
+/// (別レシーバーの起床で誤って書き戻さないため)。
+fn short_sibling_path(
+    api: &hidapi::HidApi,
+    vid: u16,
+    pid: u16,
+    long_path: &std::ffi::CStr,
+) -> Option<CString> {
+    let long_norm = normalize_hid_path(&long_path.to_string_lossy());
+    let mut candidates: Vec<CString> = api
+        .device_list()
+        .filter(|d| {
+            d.vendor_id() == vid
+                && d.product_id() == pid
+                && d.usage_page() == 0xFF00
+                && d.usage() == 0x0001
+        })
+        .map(|d| d.path().to_owned())
+        .collect();
+    if let Some(p) = candidates
+        .iter()
+        .find(|p| normalize_hid_path(&p.to_string_lossy()) == long_norm)
+    {
+        return Some(p.clone());
+    }
+    if candidates.len() == 1 {
+        return candidates.pop();
+    }
+    None
+}
+
 /// パス文字列の安定ハッシュ (シリアルが無いデバイスの ID 用)。
 fn fxhash(b: &[u8]) -> u32 {
     let mut h: u32 = 0x811c9dc5;
@@ -580,4 +641,25 @@ fn fxhash(b: &[u8]) -> u32 {
         h = h.wrapping_mul(0x01000193);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_hid_path;
+
+    #[test]
+    fn normalize_hid_path_matches_siblings() {
+        // Windows の HID path 例: 同一 MI の Col01/Col02 は正規化で一致する。
+        let col01 = r"\\?\hid#vid_046d&pid_c52b&mi_02&col01#7&1234&0&0000#{4d1e55b2}";
+        let col02 = r"\\?\hid#vid_046d&pid_c52b&mi_02&col02#7&1234&0&0001#{4d1e55b2}";
+        // 末尾のインスタンス番号まで違う場合は一致しない (別個体扱い)。
+        assert_ne!(normalize_hid_path(col01), normalize_hid_path(col02));
+        let col02_same = r"\\?\hid#vid_046d&pid_c52b&mi_02&col02#7&1234&0&0000#{4d1e55b2}";
+        assert_eq!(normalize_hid_path(col01), normalize_hid_path(col02_same));
+        // 大文字小文字は無視する。
+        assert_eq!(
+            normalize_hid_path(r"HID#VID_046D&COL01"),
+            normalize_hid_path(r"hid#vid_046d&col02")
+        );
+    }
 }
