@@ -41,9 +41,17 @@ pub struct Prefs {
     /// 起動時にデバイスの前回の状態を復元する (既定は ON)。
     #[serde(default = "default_true")]
     pub restore_last_state: bool,
-    /// マウスの Easy-Switch 切替にキーボードを連動させる (既定は OFF)。
+    /// 旧: マウスの Easy-Switch 切替にキーボードを連動させる (v0.4.5 まで既定 OFF)。
+    /// v0.4.6 から既定 ON にしたため、実効値は `host_follow_on()` を使う
+    /// (この旧フィールドは移行用に残すだけ)。
     #[serde(default)]
     pub host_follow: bool,
+    /// Easy-Switch 連動の明示設定。None = 未設定 (既定 ON)。
+    /// 既存 prefs.json の旧 `host_follow: false` は「既定のまま」か
+    /// 「意図して OFF」か区別できないため、未設定なら ON として扱い、
+    /// トグルを触った時点でここへ明示値を書く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_follow_v2: Option<bool>,
     /// タスクトレイに電池残量を表示する (既定は ON)。
     #[serde(default = "default_true")]
     pub battery_tray: bool,
@@ -72,12 +80,16 @@ pub struct Prefs {
     /// 保存した設定プロファイル (デバイスごとの Change 列)。
     #[serde(default)]
     pub profiles: Vec<SavedProfile>,
-    /// アプリ連動ルール (そのアプリが前面の間プロファイルを適用)。
+    /// アプリ連動ルール (そのアプリが前面の間、デバイスごとのプリセットを適用)。
     #[serde(default)]
     pub app_rules: Vec<AppRule>,
-    /// どのアプリにも一致しないときに適用するデフォルトプロファイル名 (空 = なし)。
+    /// どのアプリにも一致しないときに適用するデフォルト (デバイスごとのプリセット)。
     /// app_rules が空のときは適用しない (自動化そのものが無効)。
     #[serde(default)]
+    pub default_presets: Vec<PresetRef>,
+    /// 旧: デフォルトプロファイル名 (v0.4.5 まで)。default_presets が空の間だけ
+    /// 旧形式として適用し、デフォルトを選び直したら消す。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub default_profile: String,
     /// 旧形式のプロセス監視ルール。読み込み時に app_rules へ移行して消す
     /// (移行用に残してあるだけ — 新規に書かない)。
@@ -166,13 +178,31 @@ impl<'de> Deserialize<'de> for SavedProfile {
     }
 }
 
-/// アプリ連動ルール: exe 名がフォアグラウンドの間プロファイルを適用する。
-/// 同じアプリに複数ルールがあれば並び順に全部適用する (下が優先)。
+/// デバイスごとのプリセット参照 (自動化のデフォルト/ルールで選ぶもの)。
+/// プリセット本体は `%APPDATA%\DeviceHub\presets\<model>\<preset>.json`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetRef {
+    /// 対象デバイス (DeviceId.0)。
+    pub device: String,
+    /// 機種識別子 (プリセットの保存フォルダ名)。
+    pub model: String,
+    /// プリセット名。
+    pub preset: String,
+}
+
+/// アプリ連動ルール: exe 名がフォアグラウンドの間、デバイスごとに選んだ
+/// プリセットを適用する。同じアプリに複数ルールがあれば並び順に全部適用
+/// する (下が優先)。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppRule {
     /// 監視する exe 名 (小文字・部分一致。例: "valorant" / ".exe" なしでも可)。
     pub process: String,
-    /// 前面の間に適用するプロファイル名 (バンドル全体)。
+    /// 前面の間に適用するプリセット (デバイスごとに 1 件まで)。
+    #[serde(default)]
+    pub presets: Vec<PresetRef>,
+    /// 旧: 前面の間に適用するプロファイル名 (v0.4.5 まで)。
+    /// presets が空の間だけ旧形式として適用し、ルールを編集したら消す。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile: String,
     /// 無効にすると評価しない (適用中に OFF ならデフォルトへ戻る)。
     #[serde(default = "proc_rule_enabled")]
@@ -230,6 +260,7 @@ impl Default for Prefs {
             close_to_tray: false,
             restore_last_state: true,
             host_follow: false,
+            host_follow_v2: None,
             battery_tray: true,
             battery_icons: true,
             battery_icon_hidden: vec![],
@@ -241,6 +272,7 @@ impl Default for Prefs {
             livefx: Default::default(),
             profiles: vec![],
             app_rules: vec![],
+            default_presets: vec![],
             default_profile: String::new(),
             proc_rules: vec![],
             usb_hub: default_usb_hub(),
@@ -301,6 +333,7 @@ impl Prefs {
             } else {
                 self.app_rules.push(AppRule {
                     process,
+                    presets: vec![],
                     profile: r.on_fg.clone(),
                     enabled: r.enabled,
                 });
@@ -326,6 +359,11 @@ impl Prefs {
                 }
             }
         }
+    }
+
+    /// Easy-Switch 連動の実効値 (未設定なら既定 ON)。
+    pub fn host_follow_on(&self) -> bool {
+        self.host_follow_v2.unwrap_or(true)
     }
 
     pub fn save(&self) {
@@ -400,6 +438,7 @@ mod tests {
         let mut p = Prefs::default();
         p.app_rules.push(AppRule {
             process: "game".into(),
+            presets: vec![],
             profile: "fps".into(),
             enabled: true,
         });
@@ -436,5 +475,31 @@ mod tests {
         let s = serde_json::to_string(&q).unwrap();
         assert!(!s.contains("proc_rules"), "{s}");
         assert!(s.contains("app_rules"), "{s}");
+    }
+
+    #[test]
+    fn preset_refs_roundtrip_and_legacy_profile_kept() {
+        // v0.4.6 形式 (デバイスごとのプリセット) が往復し、旧プロファイル参照も読める。
+        let q: Prefs = serde_json::from_str(
+            r#"{"app_rules":[{"process":"game","presets":[{"device":"m1","model":"mx-ergo","preset":"fps"}],"enabled":true},{"process":"old","profile":"desk"}],"default_presets":[{"device":"m1","model":"mx-ergo","preset":"normal"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(q.app_rules[0].presets.len(), 1);
+        assert_eq!(q.app_rules[0].presets[0].preset, "fps");
+        assert_eq!(q.app_rules[1].profile, "desk");
+        assert_eq!(q.default_presets[0].model, "mx-ergo");
+        // 空の旧 profile は保存時に出ない。
+        let s = serde_json::to_string(&q).unwrap();
+        assert_eq!(s.matches("\"profile\"").count(), 1, "{s}");
+    }
+
+    #[test]
+    fn host_follow_defaults_on_until_explicitly_set() {
+        // 旧 prefs (host_follow: false のみ) でも未設定扱いで ON。
+        let q: Prefs = serde_json::from_str(r#"{"host_follow":false}"#).unwrap();
+        assert!(q.host_follow_on());
+        let q: Prefs = serde_json::from_str(r#"{"host_follow_v2":false}"#).unwrap();
+        assert!(!q.host_follow_on());
+        assert!(Prefs::default().host_follow_on());
     }
 }

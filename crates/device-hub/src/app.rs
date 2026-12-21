@@ -380,8 +380,12 @@ pub struct Shell {
     pub test: crate::pages::test::TestState,
     /// 録画中のプロファイル (prefs.profiles の index)。`apply` で Change を追記する。
     pub rec_profile: Option<usize>,
-    /// アプリ連動で現在適用中のプロファイル列 (desired と比較して遷移判定)。
-    pub proc_applied: Vec<String>,
+    /// アプリ連動で現在適用中のアクション列 (desired と比較して遷移判定)。
+    pub proc_applied: Vec<crate::procmon::AutoAction>,
+    /// デバイスが受理可能になるまで保留したプリセット適用。
+    pub proc_pending_presets: Vec<crate::prefs::PresetRef>,
+    /// Easy-Switch 連動の消失推測の監視状態 (procmon)。
+    pub host_follow_watch: crate::procmon::HostFollowWatch,
     /// 直前 tick の前面 exe (Some = 解決成功)。遷移は 2 tick 連続で同じときだけ評価。
     pub proc_fg: Option<String>,
     /// セッションが書き込み可能になるまで保留した変更列 (デバイス id → 残りの Change)。
@@ -485,7 +489,7 @@ impl Shell {
         hub.fw_enabled = prefs.fw_check;
         hub.fw_native = prefs.fw_native_notify;
         hub.restore_last = prefs.restore_last_state;
-        hub.host_follow = prefs.host_follow;
+        hub.host_follow = prefs.host_follow_on();
         hub.scan();
 
         // ワーカーからの結果を受け取る (来たときだけ起きる)。
@@ -761,6 +765,8 @@ impl Shell {
             test: Default::default(),
             rec_profile: None,
             proc_applied: vec![],
+            proc_pending_presets: vec![],
+            host_follow_watch: Default::default(),
             proc_fg: None,
             proc_pending: vec![],
             proc_retry: Default::default(),
@@ -1107,7 +1113,14 @@ impl Shell {
             }
             // プロファイル録画中: 対象デバイスへの変更を Change 列として追記する。
             // 直前と同じ対象への連続変更 (スライダードラッグの中間値) は最新だけ残す。
-            if let Some(pi) = self.rec_profile {
+            // 手動専用設定 (永続割り当て・接続先等) はプロファイルに記録しない
+            // (自動化で書き戻されてボタンが効かなくなる事故の防止)。
+            let recordable = !matches!(
+                &change,
+                Change::Setting { id, .. } if crate::store::is_manual_only_setting(id)
+            );
+            if recordable {
+                if let Some(pi) = self.rec_profile {
                 if let Some(p) = self.prefs.profiles.get_mut(pi) {
                     if let Some(t) = p.devices.iter_mut().find(|t| t.device == id.0) {
                         match t.changes.last_mut() {
@@ -1116,6 +1129,7 @@ impl Shell {
                         }
                         self.prefs.save();
                     }
+                }
                 }
             }
             self.hub.apply(&id, change);

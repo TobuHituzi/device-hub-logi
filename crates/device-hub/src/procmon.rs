@@ -1,8 +1,9 @@
-//! アプリ連動 — フォアグラウンドの exe 名を見て、プロファイルを自動適用する。
+//! アプリ連動 — フォアグラウンドの exe 名を見て、プリセットを自動適用する。
 //!
-//! 管理モデルはアプリ中心: `prefs.app_rules` の「アプリ → プロファイル」と
-//! `prefs.default_profile` (デフォルト) だけを持つ。~1 秒おきに前面 exe を評価し、
-//! 「今あるべきプロファイル列」(一致したルールのプロファイル、無ければデフォルト)
+//! 管理モデルはアプリ中心: `prefs.app_rules` の「アプリ → デバイスごとの
+//! プリセット」と `prefs.default_presets` (デフォルト) を持つ (旧プロファイル
+//! 参照は移行期間だけフォールバック)。~1 秒おきに前面 exe を評価し、
+//! 「今あるべきアクション列」(一致したルールのプリセット、無ければデフォルト)
 //! が前回適用した列と変わったときだけ適用する。最小化中も 33ms ティッカー経由で動く。
 //!
 //! 評価ルール:
@@ -17,7 +18,7 @@
 //! 変更は `proc_pending` に積み、受理可能になってから drain する — 無言で消えない。
 
 use crate::app::Shell;
-use crate::prefs::AppRule;
+use crate::prefs::{AppRule, PresetRef};
 use devhub_core::{Change, DeviceId};
 use gpui_kit::prelude::*;
 
@@ -158,26 +159,125 @@ fn rule_matches(rule: &AppRule, fg: &str) -> bool {
     !pat.is_empty() && fg.contains(&pat)
 }
 
-/// 今あるべきプロファイル列 (純粋関数 — 副作用なし)。
+/// 自動化で適用する 1 件。デバイスごとのプリセットが正で、旧プロファイルは
+/// 移行期間だけ残す (ルールを編集するとプリセット形式になる)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoAction {
+    Preset(PresetRef),
+    Profile(String),
+}
+
+impl AutoAction {
+    fn label(&self) -> String {
+        match self {
+            AutoAction::Preset(p) => format!("プリセット「{}」", p.preset),
+            AutoAction::Profile(n) => format!("プロファイル「{n}」"),
+        }
+    }
+}
+
+/// ルール 1 件ぶんのアクション列。プリセットがあればそれを使い、無ければ
+/// 旧プロファイル参照にフォールバックする。
+fn rule_actions(rule: &AppRule) -> Vec<AutoAction> {
+    if !rule.presets.is_empty() {
+        rule.presets
+            .iter()
+            .cloned()
+            .map(AutoAction::Preset)
+            .collect()
+    } else if !rule.profile.is_empty() {
+        vec![AutoAction::Profile(rule.profile.clone())]
+    } else {
+        vec![]
+    }
+}
+
+/// デフォルトのアクション列 (プリセット優先、無ければ旧プロファイル)。
+fn default_actions(prefs: &crate::prefs::Prefs) -> Vec<AutoAction> {
+    if !prefs.default_presets.is_empty() {
+        prefs
+            .default_presets
+            .iter()
+            .cloned()
+            .map(AutoAction::Preset)
+            .collect()
+    } else if !prefs.default_profile.is_empty() {
+        vec![AutoAction::Profile(prefs.default_profile.clone())]
+    } else {
+        vec![]
+    }
+}
+
+/// 今あるべきアクション列 (純粋関数 — 副作用なし)。
 ///
-/// 有効で前面に一致するルールのプロファイルを並び順に集め、同名は先頭だけ残す。
-/// 一致が無ければデフォルト (空でなければ 1 件)。ルールが 1 件も無ければ
-/// 自動化そのものが無効なので空 (デフォルトだけでは適用しない)。
-fn desired_profiles(rules: &[AppRule], default_profile: &str, fg: &str) -> Vec<String> {
+/// 有効で前面に一致するルールのアクションを並び順に集め、重複は先頭だけ
+/// 残す。一致が無ければデフォルト。ルールが 1 件も無ければ自動化そのものが
+/// 無効なので空 (デフォルトだけでは適用しない)。
+fn desired_actions(
+    rules: &[AppRule],
+    default: &[AutoAction],
+    fg: &str,
+) -> Vec<AutoAction> {
     if rules.is_empty() {
         return vec![];
     }
-    let mut out: Vec<String> = vec![];
+    let mut out: Vec<AutoAction> = vec![];
     for r in rules {
-        if r.enabled && !r.profile.is_empty() && rule_matches(r, fg) && !out.contains(&r.profile) {
-            out.push(r.profile.clone());
+        if r.enabled && rule_matches(r, fg) {
+            for a in rule_actions(r) {
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
         }
     }
-    if out.is_empty() && !default_profile.is_empty() {
-        out.push(default_profile.to_string());
+    if out.is_empty() {
+        out = default.to_vec();
     }
     out
 }
+
+/// Easy-Switch 連動の消失推測の監視状態。
+///
+/// MX Ergo のような機種は Easy-Switch ボタンが 0x1B04 のコントロールに無く、
+/// 0x1814 の切替通知も出さない (announces なし) ため、ボタン押下そのものは
+/// 拾えない。代わりに「直前までカーソルが動いていたのにマウスが突然
+/// 応答しなくなった」ことを切替と推測する。スリープは無操作が続いた後に
+/// 入るので、カーソル移動が最近ならスリープではない、という切り分け。
+/// 推測が外れる場合 (電源 OFF 等) に備え、連動トグルで切れるようにしてある。
+#[derive(Default)]
+pub struct HostFollowWatch {
+    /// 前回 tick のカーソル位置。
+    cursor: Option<(i32, i32)>,
+    /// 最後にカーソルが動いた時刻。
+    last_cursor_move: Option<std::time::Instant>,
+    /// デバイスごとの前回 asleep 状態 (遷移検知用)。
+    prev_asleep: std::collections::HashMap<String, bool>,
+    /// 推測した切替の保留 (マウス id, 切替先, 実行時刻)。
+    /// 保留中にマウスが戻ったら取り消す。
+    pending: Option<(String, u8, std::time::Instant)>,
+}
+
+/// カーソル位置 (Windows のみ。それ以外は None で推測は働かない)。
+#[cfg(windows)]
+fn cursor_pos() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).ok()? };
+    Some((pt.x, pt.y))
+}
+
+#[cfg(not(windows))]
+fn cursor_pos() -> Option<(i32, i32)> {
+    None
+}
+
+/// 消失推測で切替とみなす「最後のカーソル移動からの経過」の上限。
+/// 消失検知自体に起床ポーリング (2 秒 × 2 回) の遅れがあるため長めに取る。
+const HOST_FOLLOW_MOVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(20);
+/// 推測してから実際にキーボードを切り替えるまでの待ち (復帰したら取消)。
+const HOST_FOLLOW_CONFIRM_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Shell {
     /// デバイスが今書き込みを受理できるか (読み込み済み・切替中でない・起きている)。
@@ -198,6 +298,8 @@ impl Shell {
     /// `Change::Profile` (構成切替) を途中に含んでいても、切替が始まった時点で
     /// 以降を保留に回すので順序が守られる。
     pub fn apply_changes(&mut self, id: &DeviceId, changes: Vec<Change>) -> (usize, usize) {
+        // 旧プロファイルに手動専用設定が混入していても書き戻さない。
+        let changes = crate::store::strip_manual_only(changes);
         let n = changes.len();
         let mut i = 0;
         while i < n && self.device_applyable(id) {
@@ -219,6 +321,24 @@ impl Shell {
 
     /// 保留分を、受理可能になったデバイスへ流す (proc_tick から毎回呼ぶ)。
     fn proc_drain(&mut self, cx: &mut Context<Self>) {
+        // 保留プリセット: 受理可能になったら差分を計算して適用する。
+        if !self.proc_pending_presets.is_empty() {
+            let pending = std::mem::take(&mut self.proc_pending_presets);
+            for p in pending {
+                let id = DeviceId(p.device.clone());
+                if self.device_applyable(&id) {
+                    let _ = self.apply_preset_ref(&p);
+                } else {
+                    // 未接続だったデバイスが後から挿された → セッションを開く。
+                    if self.hub.session(&id).is_none()
+                        && self.hub.devices.iter().any(|d| d.id == id && d.supported)
+                    {
+                        self.hub.open(&id, false);
+                    }
+                    self.proc_pending_presets.push(p);
+                }
+            }
+        }
         if self.proc_pending.is_empty() {
             return;
         }
@@ -254,7 +374,7 @@ impl Shell {
             }
             if had > 0 && q.is_empty() {
                 self.toast(
-                    format!("予約していたプロファイル分を適用しました ({did})"),
+                    format!("予約していた自動化分を適用しました ({did})"),
                     false,
                     cx,
                 );
@@ -267,7 +387,44 @@ impl Shell {
         }
     }
 
-    /// プロファイル名で適用 (バンドル全体を全対象デバイスへ流す)。
+    /// プリセット参照を対象デバイスへ適用する。
+    /// 戻り値は (送れた件数, 保留した件数, 全件数)。プリセットが読めなければ None。
+    fn apply_preset_ref(&mut self, p: &PresetRef) -> Option<(usize, usize, usize)> {
+        let id = DeviceId(p.device.clone());
+        // セッションを開けるなら開く。未接続/未 ready なら保留へ回す
+        // (差分は現在値が読めてから計算する)。
+        if self.hub.session(&id).is_none()
+            && self.hub.devices.iter().any(|d| d.id == id && d.supported)
+        {
+            self.hub.open(&id, false);
+        }
+        let preset = crate::presets::list(&p.model)
+            .into_iter()
+            .find(|x| x.name == p.preset)?;
+        let mut target = crate::presets::load(&preset).ok()?;
+        if !self.device_applyable(&id) {
+            if !self.proc_pending_presets.contains(p) {
+                self.proc_pending_presets.push(p.clone());
+            }
+            return Some((0, 1, 1));
+        }
+        let (caps, cur) = {
+            let s = self.hub.session(&id)?;
+            (s.caps.clone()?, s.state.clone()?)
+        };
+        if crate::store::state_compatible(&caps, &target).is_err() {
+            return None;
+        }
+        // プリセットは現在選択中の構成へだけ反映する (手動適用と同じ)。
+        // 永続割り当て・接続先・キー無効化は diff_changes が除外する。
+        target.profile.active = cur.profile.active;
+        let changes = crate::store::diff_changes(&caps, &cur, &target);
+        let n = changes.len();
+        let (sent, held) = self.apply_changes(&id, changes);
+        Some((sent, held, n))
+    }
+
+    /// 旧プロファイル名で適用 (バンドル全体を全対象デバイスへ流す)。
     /// 戻り値は (送れた件数, 保留した件数, 全件数)。見つからなければ None。
     fn apply_profile_named(&mut self, name: &str) -> Option<(usize, usize, usize)> {
         let profile = self
@@ -279,42 +436,170 @@ impl Shell {
         let (mut sent, mut held, mut n) = (0usize, 0usize, 0usize);
         for t in &profile.devices {
             let id = DeviceId(t.device.clone());
-            // セッションを開けるなら開く。未接続/未 ready でも諦めず、変更は
-            // apply_changes が保留キューへ積む (接続・覚醒・読み込み後に drain)。
             if self.hub.session(&id).is_none()
                 && self.hub.devices.iter().any(|d| d.id == id && d.supported)
             {
                 self.hub.open(&id, false);
             }
-            n += t.changes.len();
-            let (s, h) = self.apply_changes(&id, t.changes.clone());
+            let changes = crate::store::strip_manual_only(t.changes.clone());
+            n += changes.len();
+            let (s, h) = self.apply_changes(&id, changes);
             sent += s;
             held += h;
         }
         Some((sent, held, n))
     }
 
-    /// ~1 秒おきに呼ぶ。フォアグラウンド遷移でプロファイルを適用する。
+    fn apply_action(&mut self, action: &AutoAction) -> Option<(usize, usize, usize)> {
+        match action {
+            AutoAction::Preset(p) => self.apply_preset_ref(p),
+            AutoAction::Profile(n) => self.apply_profile_named(n),
+        }
+    }
+
+    /// Easy-Switch 連動の消失推測 (proc_tick から ~1 秒おき)。
+    ///
+    /// 通知 (0x1814) を出す機種は store 側で即時連動する。ここでは通知を
+    /// 出さない機種向けに、マウスの突然の消失を推測で拾う:
+    /// - 接続先が 2 つだけのマウス (切替先が一意に決まる) が対象。
+    /// - 起きていたマウスが応答しなくなり、かつ直近
+    ///   `HOST_FOLLOW_MOVE_WINDOW` 以内にカーソルが動いていたら切替と推測。
+    ///   スリープは無操作の後にしか入らないので、移動直後の消失は
+    ///   切替 (または電源 OFF) のはず。
+    /// - 推測後 `HOST_FOLLOW_CONFIRM_WAIT` 待って、戻ってこなければ
+    ///   キーボードを同じ番号の接続先へ切り替える (ペアリング済み確認は
+    ///   ドライバのガードが行う)。
+    fn host_follow_tick(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        if let Some(pos) = cursor_pos() {
+            if self.host_follow_watch.cursor.is_some_and(|c| c != pos) {
+                self.host_follow_watch.last_cursor_move = Some(now);
+            }
+            self.host_follow_watch.cursor = Some(pos);
+        }
+        if !self.hub.host_follow {
+            self.host_follow_watch.pending = None;
+            // 遷移の基準だけは追い続ける (ON にした瞬間に誤検知しない)。
+            for d in &self.hub.devices {
+                self.host_follow_watch
+                    .prev_asleep
+                    .insert(d.id.0.clone(), d.asleep);
+            }
+            return;
+        }
+        // 保留中の推測: マウスが戻ったら取消、期限が来たらキーボードを切替。
+        if let Some((mid, target, at)) = self.host_follow_watch.pending.clone() {
+            let back = self
+                .hub
+                .devices
+                .iter()
+                .any(|d| d.id.0 == mid && !d.asleep);
+            if back {
+                self.host_follow_watch.pending = None;
+            } else if now >= at {
+                self.host_follow_watch.pending = None;
+                let mut followed = 0usize;
+                for d in self.hub.devices.clone() {
+                    if d.kind != devhub_core::DeviceKind::Keyboard {
+                        continue;
+                    }
+                    let has = self
+                        .hub
+                        .session(&d.id)
+                        .and_then(|s| s.caps.as_ref())
+                        .is_some_and(|c| c.setting("host_switch").is_some());
+                    if has {
+                        self.hub.apply(
+                            &d.id,
+                            Change::Setting {
+                                id: "host_switch".into(),
+                                value: devhub_core::SettingValue::Choice(target as i64),
+                            },
+                        );
+                        followed += 1;
+                    }
+                }
+                if followed > 0 {
+                    self.toast(
+                        format!(
+                            "マウスの接続先切替を検知: キーボードも接続先{}へ切り替えます",
+                            target + 1
+                        ),
+                        false,
+                        cx,
+                    );
+                }
+            }
+        }
+        // 消失遷移の検知。
+        let moved_recently = self
+            .host_follow_watch
+            .last_cursor_move
+            .is_some_and(|t| now.duration_since(t) <= HOST_FOLLOW_MOVE_WINDOW);
+        for d in self.hub.devices.clone() {
+            let prev = self
+                .host_follow_watch
+                .prev_asleep
+                .insert(d.id.0.clone(), d.asleep);
+            if d.kind != devhub_core::DeviceKind::Mouse || !d.asleep || prev != Some(false) {
+                continue;
+            }
+            if !moved_recently || self.host_follow_watch.pending.is_some() {
+                continue;
+            }
+            // 接続先が 2 つで現在値が分かっているマウスだけ (切替先が一意)。
+            let Some(s) = self.hub.session(&d.id) else {
+                continue;
+            };
+            let (Some(caps), Some(state)) = (s.caps.as_ref(), s.state.as_ref()) else {
+                continue;
+            };
+            let Some(spec) = caps.setting("host_switch") else {
+                continue;
+            };
+            let devhub_core::SettingKind::Choice { options } = &spec.kind else {
+                continue;
+            };
+            if options.len() != 2 {
+                continue;
+            }
+            let Some(cur) = state.settings.get("host_switch") else {
+                continue;
+            };
+            let cur = cur.as_choice();
+            if !(0..2).contains(&cur) {
+                continue;
+            }
+            let target = (1 - cur) as u8;
+            self.host_follow_watch.pending =
+                Some((d.id.0.clone(), target, now + HOST_FOLLOW_CONFIRM_WAIT));
+        }
+    }
+
+    /// ~1 秒おきに呼ぶ。フォアグラウンド遷移でプリセットを適用する。
     ///
     /// - 前面 exe の解決に失敗した tick は遷移評価しない (権限の高い窓などで
     ///   None になると全ルールが「離脱」と誤判定されてデフォルトを書き込むのを防ぐ)。
     /// - 前面が 2 tick 連続で同じときだけ評価する (alt-tab を速く往復した
     ///   中間状態へ EEPROM 書き込みをしない = フラッシュ保護)。
-    /// - あるべきプロファイル列が前回適用分と変わったときだけ、その列を順に適用する
+    /// - あるべきアクション列が前回適用分と変わったときだけ、その列を順に適用する
     ///   (アプリ A → アプリ B の直接切替でも B の列がそのまま勝つ)。
     pub fn proc_tick(&mut self, cx: &mut Context<Self>) {
+        self.host_follow_tick(cx);
         self.proc_drain(cx);
         if self.prefs.app_rules.is_empty() {
             // ルール全削除 = 管理下から外れた。適用中だった分はデフォルトへ
             // 一度だけ戻して終わる (デフォルト単独では以後適用しない)。
             if !self.proc_applied.is_empty() {
-                let default = self.prefs.default_profile.clone();
-                let was_default = self.proc_applied == [default.clone()];
+                let default = default_actions(&self.prefs);
+                let was_default = self.proc_applied == default;
                 self.proc_applied.clear();
+                self.proc_pending_presets.clear();
                 if !default.is_empty() && !was_default {
-                    let res = self.apply_profile_named(&default);
-                    let detail = if res.is_some() { "" } else { " (未検出)" };
-                    self.toast(format!("復帰「{default}」{detail} — ルール解除"), false, cx);
+                    for a in &default {
+                        let _ = self.apply_action(a);
+                    }
+                    self.toast("デフォルトへ復帰 — ルール解除".to_string(), false, cx);
                 }
                 cx.notify();
             }
@@ -327,13 +612,16 @@ impl Shell {
             return;
         }
         let Some(fg) = fg else { return };
-        let desired = desired_profiles(&self.prefs.app_rules, &self.prefs.default_profile, &fg);
+        let default = default_actions(&self.prefs);
+        let desired = desired_actions(&self.prefs.app_rules, &default, &fg);
         if desired == self.proc_applied {
             return;
         }
+        // 遷移したら、前の遷移で保留したプリセットは捨てる (古い適用をしない)。
+        self.proc_pending_presets.clear();
         let mut msgs: Vec<String> = vec![];
-        for name in &desired {
-            let res = self.apply_profile_named(name);
+        for action in &desired {
+            let res = self.apply_action(action);
             let detail = match res {
                 None => "未検出".to_string(),
                 Some((sent, held, n)) => {
@@ -341,17 +629,17 @@ impl Shell {
                         if sent > 0 {
                             format!("{sent}/{n} 件・残り予約")
                         } else {
-                            format!("{n} 件を予約")
+                            "予約".to_string()
                         }
                     } else {
                         format!("{n} 件")
                     }
                 }
             };
-            msgs.push(format!("適用「{name}」{detail}"));
+            msgs.push(format!("適用{} {detail}", action.label()));
         }
-        // 未検出のプロファイルも「適用済み」として記録する (毎 tick トーストを
-        // 出し続けないため。作り直したら前面切替で拾う)。
+        // 未検出のプリセット/プロファイルも「適用済み」として記録する
+        // (毎 tick トーストを出し続けないため。作り直したら前面切替で拾う)。
         self.proc_applied = desired;
         if !msgs.is_empty() {
             self.toast(format!("{} — {fg}", msgs.join(" → ")), false, cx);
@@ -360,10 +648,14 @@ impl Shell {
     }
 
     /// ルールが今「適用中」か (UI の状態表示用): 有効で前面に一致し、
-    /// そのプロファイルが適用済み列に入っている。
+    /// そのアクションが適用済み列に入っている。
     pub fn app_rule_active(&self, idx: usize, fg: &str) -> bool {
         self.prefs.app_rules.get(idx).is_some_and(|r| {
-            r.enabled && rule_matches(r, fg) && self.proc_applied.contains(&r.profile)
+            r.enabled
+                && rule_matches(r, fg)
+                && rule_actions(r)
+                    .iter()
+                    .any(|a| self.proc_applied.contains(a))
         })
     }
 }
@@ -376,9 +668,27 @@ mod tests {
     fn rule(process: &str, profile: &str) -> AppRule {
         AppRule {
             process: process.into(),
+            presets: vec![],
             profile: profile.into(),
             enabled: true,
         }
+    }
+
+    fn preset_rule(process: &str, device: &str, preset: &str) -> AppRule {
+        AppRule {
+            process: process.into(),
+            presets: vec![PresetRef {
+                device: device.into(),
+                model: "mx-ergo".into(),
+                preset: preset.into(),
+            }],
+            profile: String::new(),
+            enabled: true,
+        }
+    }
+
+    fn prof(name: &str) -> AutoAction {
+        AutoAction::Profile(name.into())
     }
 
     #[test]
@@ -443,49 +753,75 @@ mod tests {
         assert!(q.profiles.is_empty());
         assert!(q.app_rules.is_empty());
         assert_eq!(q.default_profile, "");
+        assert!(q.default_presets.is_empty());
     }
 
-    // ---------------- desired_profiles ----------------
+    // ---------------- desired_actions ----------------
 
     #[test]
     fn desired_match_then_default_fallback() {
         let rules = vec![rule("valorant", "fps")];
+        let default = vec![prof("desk")];
         assert_eq!(
-            desired_profiles(&rules, "desk", "valorant.exe"),
-            vec!["fps".to_string()]
+            desired_actions(&rules, &default, "valorant.exe"),
+            vec![prof("fps")]
         );
         // 一致なし → デフォルト。
         assert_eq!(
-            desired_profiles(&rules, "desk", "chrome.exe"),
-            vec!["desk".to_string()]
+            desired_actions(&rules, &default, "chrome.exe"),
+            vec![prof("desk")]
         );
         // デフォルトなし → 何もしない。
-        assert!(desired_profiles(&rules, "", "chrome.exe").is_empty());
+        assert!(desired_actions(&rules, &[], "chrome.exe").is_empty());
     }
 
     #[test]
     fn desired_no_rules_no_automation() {
         // ルールが無ければデフォルトがあっても適用しない。
-        assert!(desired_profiles(&[], "desk", "chrome.exe").is_empty());
+        assert!(desired_actions(&[], &[prof("desk")], "chrome.exe").is_empty());
+    }
+
+    #[test]
+    fn desired_preset_rule_per_device() {
+        // デバイスごとのプリセットがそのままアクションになる。
+        let mut r = preset_rule("game", "mouse", "fps");
+        r.presets.push(PresetRef {
+            device: "kbd".into(),
+            model: "ergo-k860".into(),
+            preset: "fps-kbd".into(),
+        });
+        let default = vec![AutoAction::Preset(PresetRef {
+            device: "mouse".into(),
+            model: "mx-ergo".into(),
+            preset: "normal".into(),
+        })];
+        let got = desired_actions(&[r], &default, "game.exe");
+        assert_eq!(got.len(), 2);
+        assert!(matches!(&got[0], AutoAction::Preset(p) if p.preset == "fps"));
+        assert!(matches!(&got[1], AutoAction::Preset(p) if p.device == "kbd"));
+        // 一致なし → デフォルトのプリセット。
+        assert_eq!(
+            desired_actions(&[preset_rule("game", "mouse", "fps")], &default, "chrome.exe"),
+            default
+        );
     }
 
     #[test]
     fn desired_app_to_app_direct_switch() {
-        // 管理下 A → 管理下 B の直接切替は B の列だけになる (デフォルトを挟まない)。
         let rules = vec![rule("apex", "b_prof"), rule("valorant", "a_prof")];
+        let default = vec![prof("desk")];
         assert_eq!(
-            desired_profiles(&rules, "desk", "valorant.exe"),
-            vec!["a_prof".to_string()]
+            desired_actions(&rules, &default, "valorant.exe"),
+            vec![prof("a_prof")]
         );
         assert_eq!(
-            desired_profiles(&rules, "desk", "apex.exe"),
-            vec!["b_prof".to_string()]
+            desired_actions(&rules, &default, "apex.exe"),
+            vec![prof("b_prof")]
         );
     }
 
     #[test]
     fn desired_multiple_rules_same_app_in_order_deduped() {
-        // 同じアプリの複数ルールは並び順に全部、同名は先頭だけ。
         let rules = vec![
             rule("valorant", "fps"),
             rule("valorant", "fps-kbd"),
@@ -493,31 +829,28 @@ mod tests {
             rule("chrome", "browse"),
         ];
         assert_eq!(
-            desired_profiles(&rules, "desk", "valorant.exe"),
-            vec!["fps".to_string(), "fps-kbd".to_string()]
+            desired_actions(&rules, &[prof("desk")], "valorant.exe"),
+            vec![prof("fps"), prof("fps-kbd")]
         );
     }
 
     #[test]
     fn desired_disabled_rule_falls_back_to_default() {
-        // 無効化したルールは一致扱いにならず、デフォルトへ戻る。
         let mut r = rule("valorant", "fps");
         r.enabled = false;
         assert_eq!(
-            desired_profiles(&[r], "desk", "valorant.exe"),
-            vec!["desk".to_string()]
+            desired_actions(&[r], &[prof("desk")], "valorant.exe"),
+            vec![prof("desk")]
         );
     }
 
     #[test]
     fn desired_all_disabled_still_default() {
-        // ルールが全部無効でも「ルールはある」のでデフォルトが効く
-        // (全削除のときだけ自動化が止まる)。
         let mut r = rule("valorant", "fps");
         r.enabled = false;
         assert_eq!(
-            desired_profiles(&[r], "desk", "anything.exe"),
-            vec!["desk".to_string()]
+            desired_actions(&[r], &[prof("desk")], "anything.exe"),
+            vec![prof("desk")]
         );
     }
 }

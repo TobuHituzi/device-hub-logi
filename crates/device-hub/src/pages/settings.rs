@@ -359,12 +359,13 @@ impl Shell {
                 ))
                 .child(ui::row(
                     "マウスの接続先切替にキーボードを連動",
-                    Some("マウスで Easy-Switch の接続先を切り替えると、同じ番号の接続先へキーボードも切り替えます (キーボード側でその接続先がペアリング済みのときのみ。既定 OFF)"),
+                    Some("マウスの Easy-Switch ボタンで接続先を切り替えると、同じ番号の接続先へキーボードも切り替えます (キーボード側でその接続先がペアリング済みのときのみ。既定 ON。切替通知を出さない機種では、マウスの消失から推測します)"),
                     ui::toggle(
                         "host-follow",
-                        self.prefs.host_follow,
+                        self.prefs.host_follow_on(),
                         cx,
                         |this, on, cx| {
+                            this.prefs.host_follow_v2 = Some(on);
                             this.prefs.host_follow = on;
                             this.prefs.save();
                             this.hub.host_follow = on;

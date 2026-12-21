@@ -1101,9 +1101,10 @@ impl Hub {
                     HubEvent::LockKeys(id, locks) => {
                         self.lock_keys.insert(id, locks);
                     }
-                    HubEvent::HostSwitchRequested { id, from: _, to } => {
+                    HubEvent::HostSwitchRequested { id, from, to } => {
                         let targets = host_follow_targets(self.host_follow, &id, &self.devices);
-                        for target in targets {
+                        let mut followed = 0usize;
+                        for target in &targets {
                             // host_switch を持たないキーボード (他社製品等) や未オープンの
                             // セッションはスキップし、不要なエラー通知を出さない。
                             let has_host_switch = self
@@ -1115,12 +1116,44 @@ impl Hub {
                                 continue;
                             }
                             self.apply(
-                                &target,
+                                target,
                                 Change::Setting {
                                     id: "host_switch".into(),
                                     value: SettingValue::Choice(to as i64),
                                 },
                             );
+                            followed += 1;
+                        }
+                        // 通知が「切替要求」(まだ切り替わっていない) の機種では
+                        // 切替元自身も送らないと動かない。既に離脱済みなら
+                        // 送信は失敗するだけなので、キーボードの後に送る。
+                        // ただし失敗トーストで驚かせないよう、切替元の
+                        // セッションがまだ応答可能 (asleep でない) ときだけ。
+                        if self.host_follow
+                            && followed > 0
+                            && self
+                                .devices
+                                .iter()
+                                .any(|d| d.id == id && !d.asleep && d.kind == DeviceKind::Mouse)
+                        {
+                            self.apply(
+                                &id,
+                                Change::Setting {
+                                    id: "host_switch".into(),
+                                    value: SettingValue::Choice(to as i64),
+                                },
+                            );
+                        }
+                        if followed > 0 {
+                            return Some((
+                                format!(
+                                    "接続先切替を検知 ({} → {}): キーボードも接続先{}へ切り替えます",
+                                    from + 1,
+                                    to + 1,
+                                    to + 1
+                                ),
+                                false,
+                            ));
                         }
                     }
                     HubEvent::Info(id, info) => self.on_info(&id, &info),
@@ -1776,14 +1809,37 @@ pub fn apply_local(s: &mut DeviceState, change: &Change) {
 
 // ------------------------------------------------------------------ 差分
 
+/// プリセット適用・自動化・前回状態復元・プロファイル記録では扱わない設定か。
+///
+/// - `host_switch`: 適用すると意図せず別 PC へ切り替わる。
+/// - `persist_*` (永続割り当て): デバイス本体に保存され全接続先に効く。
+///   プリセット/自動化が毎回書き換えると、例えば戻るボタンの永続割り当てが
+///   「無効」のまま固定されてボタンが効かなくなる。手動変更だけに限る。
+/// - `disable_*` (キー無効化): 同じくデバイス側に残る無効化。手動変更だけ。
+/// - `fn_lock_pin`: アプリ側の監視トグルで、デバイス状態ではない。
+pub fn is_manual_only_setting(id: &str) -> bool {
+    id == "host_switch"
+        || id == "fn_lock_pin"
+        || id.starts_with("persist_")
+        || id.starts_with("disable_")
+}
+
+/// 変更列から手動専用設定を取り除く (旧プロファイルの適用時など)。
+pub fn strip_manual_only(changes: Vec<Change>) -> Vec<Change> {
+    changes
+        .into_iter()
+        .filter(|c| !matches!(c, Change::Setting { id, .. } if is_manual_only_setting(id)))
+        .collect()
+}
+
 /// `cur` を `target` に揃えるための Change 列 (caps の範囲内だけ)。
 /// 元に戻す / やり直し、プリセットの適用、ファイルからの読み込みで共用する。
 pub fn diff_changes(caps: &Capabilities, cur: &DeviceState, target: &DeviceState) -> Vec<Change> {
     let mut out: Vec<Change> = vec![];
     for (id, v) in &target.settings {
-        // host_switch は起動時の前回状態復元やプリセット・自動化で適用すると
-        // 意図せず別 PC へ切り替わってしまうため、差分適用では絶対に扱わない。
-        if id == "host_switch" {
+        // 手動専用設定 (接続先・永続割り当て・キー無効化等) は差分適用では
+        // 絶対に扱わない (is_manual_only_setting 参照)。
+        if is_manual_only_setting(id) {
             continue;
         }
         let Some(spec) = caps.setting(id) else { continue };
@@ -1931,6 +1987,9 @@ pub fn diff_changes(caps: &Capabilities, cur: &DeviceState, target: &DeviceState
 pub fn snapshot_changes(caps: &Capabilities, st: &DeviceState) -> Vec<Change> {
     let mut out = vec![];
     for (id, v) in &st.settings {
+        if is_manual_only_setting(id) {
+            continue;
+        }
         if caps.setting(id).is_some() {
             out.push(Change::Setting {
                 id: id.clone(),
@@ -2545,6 +2604,63 @@ mod worker_queue_tests {
         assert!(host_follow_targets(true, &DeviceId("kb1".into()), &devs).is_empty());
         // 未知のソース ID も空。
         assert!(host_follow_targets(true, &DeviceId("missing".into()), &devs).is_empty());
+    }
+
+    #[test]
+    fn manual_only_settings_are_excluded_from_diff_and_snapshot() {
+        // 永続割り当て・キー無効化・接続先はプリセット/自動化/復元で
+        // 書き換えない (戻るボタンが「無効」で固定される事故の防止)。
+        for id in [
+            "host_switch",
+            "persist_0053",
+            "disable_caps",
+            "fn_lock_pin",
+        ] {
+            assert!(is_manual_only_setting(id), "{id}");
+        }
+        for id in ["reprog_0053", "pointer_speed", "fn_swap"] {
+            assert!(!is_manual_only_setting(id), "{id}");
+        }
+        let (_, mut caps, st) = demo_kb();
+        // caps に persist_0053 を足しても diff/snapshot に出ないこと。
+        caps.settings.push(devhub_core::SettingSpec::choice(
+            "persist_0053",
+            devhub_core::section::CLICK,
+            "戻るボタンの永続割り当て",
+            vec![
+                devhub_core::ChoiceOpt::new(0, "既定"),
+                devhub_core::ChoiceOpt::new(-1, "無効"),
+            ],
+        ));
+        let mut target = st.clone();
+        target
+            .settings
+            .insert("persist_0053".into(), SettingValue::Choice(-1));
+        let mut cur = st;
+        cur.settings
+            .insert("persist_0053".into(), SettingValue::Choice(0));
+        assert!(
+            !diff_changes(&caps, &cur, &target)
+                .iter()
+                .any(|c| matches!(c, Change::Setting { id, .. } if id == "persist_0053"))
+        );
+        assert!(
+            !snapshot_changes(&caps, &target)
+                .iter()
+                .any(|c| matches!(c, Change::Setting { id, .. } if id == "persist_0053"))
+        );
+        // 旧プロファイルに混入していても適用前に落とせること。
+        let stripped = strip_manual_only(vec![
+            Change::Setting {
+                id: "persist_0053".into(),
+                value: SettingValue::Choice(-1),
+            },
+            Change::Setting {
+                id: "reprog_0053".into(),
+                value: SettingValue::Choice(0),
+            },
+        ]);
+        assert_eq!(stripped.len(), 1);
     }
 
     #[test]

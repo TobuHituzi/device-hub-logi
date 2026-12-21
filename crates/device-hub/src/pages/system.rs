@@ -376,6 +376,7 @@ impl Shell {
         for (i, pr) in list.iter().enumerate() {
             let (a, b, c, o) = (pr.clone(), pr.clone(), pr.clone(), pr.clone());
             let m_row = model_owned.clone();
+            let m_ren = model_owned.clone();
             body = body.child(
                 div()
                     .flex()
@@ -446,11 +447,36 @@ impl Shell {
                         cx,
                         move |this, w, cx| {
                             let b = b.clone();
+                            let model_ren = m_ren.clone();
                             this.modal = Some(Modal::Text {
                                 title: "プリセット名を変更".into(),
                                 on_ok: Rc::new(move |this, v, _, cx| {
-                                    if let Err(e) = crate::presets::rename(&b, v.trim()) {
-                                        this.toast(e, true, cx);
+                                    let new_name = v.trim().to_string();
+                                    match crate::presets::rename(&b, &new_name) {
+                                        Ok(()) => {
+                                            // 自動化 (デフォルト/ルール) の参照も追従する。
+                                            let mut changed = false;
+                                            for x in this.prefs.default_presets.iter_mut() {
+                                                if x.model == model_ren && x.preset == b.name {
+                                                    x.preset = new_name.clone();
+                                                    changed = true;
+                                                }
+                                            }
+                                            for r in this.prefs.app_rules.iter_mut() {
+                                                for x in r.presets.iter_mut() {
+                                                    if x.model == model_ren
+                                                        && x.preset == b.name
+                                                    {
+                                                        x.preset = new_name.clone();
+                                                        changed = true;
+                                                    }
+                                                }
+                                            }
+                                            if changed {
+                                                this.prefs.save();
+                                            }
+                                        }
+                                        Err(e) => this.toast(e, true, cx),
                                     }
                                     cx.notify();
                                 }),

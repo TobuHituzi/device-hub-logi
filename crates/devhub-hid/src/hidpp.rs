@@ -1383,6 +1383,23 @@ pub fn open(
         // 落ちていれば入れ直す (アプリ再起動やデバイス再接続で割り当て
         // 表示だけが残る状態を防ぐ)。
         let kind = drv.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+        if kind == DeviceKind::Mouse {
+            // マウスの divert はキー割り当て (割り当て先=自分自身+divert) の
+            // ときだけ要る。open 直後はキー割り当ての記憶 (key_assign) が
+            // 空なので、残っている divert は前セッションの孤児 — そのまま
+            // だと押下がホストへ転送されるのに受け手の表に無く、ボタンが
+            // 効かなくなる (戻るボタン等)。割り当て先は保ったまま divert
+            // だけ落としてファーム側の動作に戻す。キー割り当てが前回状態
+            // 復元/自動化で必要な場合は、読み込み後の差分適用で再設定される。
+            for c in &controls {
+                if let Ok((flags, tid)) = drv.session.control_reporting(c.cid) {
+                    if flags & 0x01 != 0 {
+                        let tid = if tid == 0 { c.cid } else { tid };
+                        let _ = drv.session.set_control_task_and_divert(c.cid, tid, false);
+                    }
+                }
+            }
+        }
         if kind == DeviceKind::Keyboard {
             for c in &controls {
                 if !c.divertable() {
@@ -1844,7 +1861,7 @@ impl DeviceDriver for HidppDriver {
                     opts,
                 );
                 s.help = Some(
-                    "デバイス本体に保存される永続割り当てです。このアプリがない PC でも有効です。すべての接続先スロットに同じ割り当てを書き込みます。一時的な割り当て (キー割り当て等) が有効な間はそちらが優先されます。"
+                    "デバイス本体に保存される永続割り当てです。このアプリがない PC でも有効です。すべての接続先スロットに同じ割り当てを書き込みます。「無効」にするとそのボタン/キーは効かなくなります (戻すときは「既定」)。一時的な割り当て (キー割り当て等) が有効な間はそちらが優先されます。プリセットや自動化では変更されません。"
                         .into(),
                 );
                 caps.settings.push(s);

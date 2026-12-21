@@ -1,9 +1,10 @@
-//! 自動化 — 設定プロファイルの録画/適用と、アプリ連動ルール。
+//! 自動化 — アプリ連動ルールと、設定プロファイルの録画/適用。
 //!
-//! - プロファイル: デバイス画面での変更を `Change` 列として録画し、ワンクリック or
-//!   アプリ連動で順に再生する。
-//! - アプリ連動: 登録したアプリがフォアグラウンドの間そのプロファイルを適用し、
-//!   それ以外はデフォルトプロファイルに戻す (procmon.rs が ~1 秒おきに評価)。
+//! - アプリ連動: 登録したアプリがフォアグラウンドの間、デバイスごとに選んだ
+//!   プリセットを適用し、それ以外はデフォルトのプリセットに戻す
+//!   (procmon.rs が ~1 秒おきに評価)。
+//! - プロファイル: デバイス画面での変更を `Change` 列として録画し、ワンクリックで
+//!   再生する (手動適用用。自動化の選択肢はプリセット)。
 
 use crate::app::Shell;
 use crate::prefs::SavedProfile;
@@ -18,8 +19,8 @@ use std::rc::Rc;
 pub struct AutoForm {
     /// 新規プロファイルの対象デバイス (対応デバイス一覧の index、複数選択)。
     pub new_devs: std::collections::BTreeSet<usize>,
-    /// ルールのプロファイル (profiles の index、usize::MAX = 未選択)。
-    pub rule_profile: usize,
+    /// ルールフォームのプリセット選択 (デバイス id → プリセット名)。
+    pub rule_presets: std::collections::BTreeMap<String, String>,
     /// 編集中のルール (Some ならフォームは更新モード)。
     pub edit_rule: Option<usize>,
     /// 「選んで適用」を開いているプロファイル。
@@ -32,7 +33,7 @@ impl Default for AutoForm {
     fn default() -> Self {
         Self {
             new_devs: std::collections::BTreeSet::new(),
-            rule_profile: usize::MAX,
+            rule_presets: std::collections::BTreeMap::new(),
             edit_rule: None,
             apply_pick: None,
             apply_sel: std::collections::BTreeSet::new(),
@@ -40,8 +41,8 @@ impl Default for AutoForm {
     }
 }
 
-/// 対応デバイスの一覧 (サイドバーと同じ並び・表示名)。
-fn dev_list(shell: &Shell) -> Vec<(DeviceId, String)> {
+/// 対応デバイスの一覧 (サイドバーと同じ並び・表示名・機種識別子)。
+fn dev_list(shell: &Shell) -> Vec<(DeviceId, String, String)> {
     let mut devices = shell.hub.devices.clone();
     devices.sort_by_key(|d| {
         (
@@ -60,9 +61,35 @@ fn dev_list(shell: &Shell) -> Vec<(DeviceId, String)> {
                 .get(&d.id.0)
                 .cloned()
                 .unwrap_or_else(|| d.name.clone());
-            (d.id, name)
+            (d.id, name, d.model)
         })
         .collect()
+}
+
+/// デバイス 1 台分のプリセット選択肢 (「なし」+ その機種のプリセット)。
+/// 現在値が削除済みプリセットなら「(未検出)」として末尾に残す。
+/// 戻り値は (表示ラベル, 値 (None = なし), 選択 index)。
+fn preset_items(
+    model: &str,
+    current: Option<&str>,
+) -> (Vec<String>, Vec<Option<String>>, usize) {
+    let mut labels = vec!["なし".to_string()];
+    let mut values: Vec<Option<String>> = vec![None];
+    for pr in crate::presets::list(model) {
+        labels.push(pr.name.clone());
+        values.push(Some(pr.name));
+    }
+    if let Some(cur) = current {
+        if !values.iter().any(|v| v.as_deref() == Some(cur)) {
+            labels.push(format!("{cur} (未検出)"));
+            values.push(Some(cur.to_string()));
+        }
+    }
+    let sel = values
+        .iter()
+        .position(|v| v.as_deref() == current)
+        .unwrap_or(0);
+    (labels, values, sel)
 }
 
 /// 選択チップの行 (デバイス/プロファイル選択用)。
@@ -228,11 +255,6 @@ impl Shell {
         cx.notify();
     }
 
-    /// 全プロファイル名の一覧 (ルール/デフォルト選択用)。
-    fn profile_names(&self) -> Vec<String> {
-        self.prefs.profiles.iter().map(|p| p.name.clone()).collect()
-    }
-
     pub fn page_auto(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::pal();
         let devs = dev_list(self);
@@ -255,8 +277,8 @@ impl Shell {
                 .iter()
                 .map(|t| {
                     devs.iter()
-                        .find(|(id, _)| id.0 == t.device)
-                        .map(|(_, n)| n.clone())
+                        .find(|(id, _, _)| id.0 == t.device)
+                        .map(|(_, n, _)| n.clone())
                         .unwrap_or_else(|| t.device.clone())
                 })
                 .collect::<Vec<_>>()
@@ -355,8 +377,10 @@ impl Shell {
                                 }
                                 // 適用中の列も追従する (再適用を誘発しない)。
                                 for a in this.proc_applied.iter_mut() {
-                                    if *a == old {
-                                        *a = v.clone();
+                                    if let crate::procmon::AutoAction::Profile(n) = a {
+                                        if *n == old {
+                                            *n = v.clone();
+                                        }
                                     }
                                 }
                                 if let Some(p) = this.prefs.profiles.get_mut(i) {
@@ -439,8 +463,8 @@ impl Shell {
                     .iter()
                     .map(|t| {
                         devs.iter()
-                            .find(|(id, _)| id.0 == t.device)
-                            .map(|(_, n)| n.clone())
+                            .find(|(id, _, _)| id.0 == t.device)
+                            .map(|(_, n, _)| n.clone())
                             .unwrap_or_else(|| t.device.clone())
                     })
                     .collect();
@@ -487,7 +511,7 @@ impl Shell {
         }
         // 新規作成フォーム — 対象デバイスは複数選べ、全デバイスへまとめて
         // 適用するバンドルになる (録画は対象内の各デバイスの変更を振り分ける)。
-        let dev_names: Vec<String> = devs.iter().map(|(_, n)| n.clone()).collect();
+        let dev_names: Vec<String> = devs.iter().map(|(_, n, _)| n.clone()).collect();
         let new_sel = self.auto_form.new_devs.clone();
         prof_body = prof_body.child(ui::row(
             "対象デバイス",
@@ -548,7 +572,7 @@ impl Shell {
                             .new_devs
                             .iter()
                             .filter_map(|&i| devs.get(i))
-                            .map(|(id, _)| crate::prefs::ProfileTarget {
+                            .map(|(id, _, _)| crate::prefs::ProfileTarget {
                                 device: id.0.clone(),
                                 changes: vec![],
                             })
@@ -576,52 +600,77 @@ impl Shell {
             Some("登録したアプリが前面の間そのプロファイルを適用し、それ以外はデフォルトに戻します · exe 名の部分一致 · 複数一致は上から順に適用 (下が優先) · 前面が安定してから切替 (~2 秒)"),
             div().child(ui::chip(fg_now.clone(), p.accent)),
         ));
-        // デフォルトプロファイル選択 (なし + 全プロファイル)。
-        let prof_names = self.profile_names();
-        let mut default_items = vec!["なし".to_string()];
-        default_items.extend(prof_names.iter().cloned());
-        let default_sel = if self.prefs.default_profile.is_empty() {
-            0
+        // デフォルト: デバイスごとにプリセットを選ぶ (なし = そのデバイスは触らない)。
+        let legacy_default = if self.prefs.default_presets.is_empty()
+            && !self.prefs.default_profile.is_empty()
+        {
+            Some(self.prefs.default_profile.clone())
         } else {
-            // 削除済みプロファイルを指していたら未選択表示 (MAX) + 未検出の注記。
-            prof_names
-                .iter()
-                .position(|n| *n == self.prefs.default_profile)
-                .map(|i| i + 1)
-                .unwrap_or(usize::MAX)
-        };
-        let default_help = if default_sel == usize::MAX {
-            format!(
-                "「{}」は未検出です (削除されたプロファイル) — 選び直してください",
-                self.prefs.default_profile
-            )
-        } else if self.prefs.app_rules.is_empty() {
-            "ルールが 1 件も無い間は適用されません".to_string()
-        } else {
-            "どのアプリにも一致しないときに適用します".to_string()
+            None
         };
         rule_body = rule_body.child(ui::row(
-            "デフォルトプロファイル",
-            Some(default_help.as_str()),
-            div().child(chips_row(
-                "default-profile",
-                &default_items,
-                default_sel,
-                cx,
-                Rc::new(|this, i, cx| {
-                    this.prefs.default_profile = if i == 0 {
-                        String::new()
-                    } else {
-                        this.profile_names().get(i - 1).cloned().unwrap_or_default()
-                    };
-                    this.prefs.save();
-                    cx.notify();
-                }),
+            "デフォルト",
+            Some(if self.prefs.app_rules.is_empty() {
+                "ルールが 1 件も無い間は適用されません。デバイスごとにプリセットを選べます"
+            } else {
+                "どのアプリにも一致しないときに、デバイスごとに選んだプリセットを適用します"
+            }),
+            div().child(ui::chip(
+                if self.prefs.default_presets.is_empty() && legacy_default.is_none() {
+                    "未設定"
+                } else {
+                    "設定済み"
+                },
+                p.faint,
             )),
         ));
+        if let Some(legacy) = &legacy_default {
+            rule_body = rule_body.child(ui::faint(format!(
+                "旧形式のデフォルトプロファイル「{legacy}」が有効です。下でプリセットを選ぶと置き換わります。"
+            )));
+        }
+        for (di, (did, dname, model)) in devs.iter().enumerate() {
+            let current = self
+                .prefs
+                .default_presets
+                .iter()
+                .find(|x| x.device == did.0)
+                .map(|x| x.preset.clone());
+            let (labels, values, sel) = preset_items(model, current.as_deref());
+            let has_presets = labels.len() > 1;
+            let (did2, model2, values2) = (did.clone(), model.clone(), values.clone());
+            rule_body = rule_body.child(ui::row(
+                format!("デフォルト: {dname}").as_str(),
+                Some(if has_presets {
+                    "このデバイスのプリセットから選びます"
+                } else {
+                    "プリセットがまだありません (デバイス画面で保存できます)"
+                }),
+                div().child(chips_row(
+                    &format!("default-preset-{di}"),
+                    &labels,
+                    sel,
+                    cx,
+                    Rc::new(move |this, i, cx| {
+                        this.prefs.default_presets.retain(|x| x.device != did2.0);
+                        if let Some(Some(name)) = values2.get(i) {
+                            this.prefs.default_presets.push(crate::prefs::PresetRef {
+                                device: did2.0.clone(),
+                                model: model2.clone(),
+                                preset: name.clone(),
+                            });
+                        }
+                        // プリセット形式へ移行したら旧プロファイル参照は消す。
+                        this.prefs.default_profile.clear();
+                        this.prefs.save();
+                        cx.notify();
+                    }),
+                )),
+            ));
+        }
         if self.prefs.app_rules.is_empty() {
             rule_body = rule_body.child(ui::faint(
-                "ルールはまだありません。ゲーム等の exe 名とプロファイルを登録すると、そのアプリが前面の間だけ自動適用し、離れるとデフォルトに戻ります。",
+                "ルールはまだありません。ゲーム等の exe 名とデバイスごとのプリセットを登録すると、そのアプリが前面の間だけ自動適用し、離れるとデフォルトに戻ります。",
             ));
         }
         for (i, rule) in self.prefs.app_rules.clone().iter().enumerate() {
@@ -629,10 +678,23 @@ impl Shell {
             let pat = rule.process.trim().to_lowercase();
             let is_running = !pat.is_empty() && running_set.iter().any(|e| e.contains(&pat));
             let editing = self.auto_form.edit_rule == Some(i);
-            let prof_name = if prof_names.contains(&rule.profile) {
-                rule.profile.clone()
+            let prof_name = if !rule.presets.is_empty() {
+                rule.presets
+                    .iter()
+                    .map(|x| {
+                        let dn = devs
+                            .iter()
+                            .find(|(id, _, _)| id.0 == x.device)
+                            .map(|(_, n, _)| n.clone())
+                            .unwrap_or_else(|| x.device.clone());
+                        format!("{dn}: {}", x.preset)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            } else if !rule.profile.is_empty() {
+                format!("プロファイル「{}」(旧形式)", rule.profile)
             } else {
-                format!("{} (未検出)", rule.profile)
+                "(未設定)".to_string()
             };
             rule_body = rule_body.child(ui::row_first(
                 format!("{} → {}", rule.process, prof_name).as_str(),
@@ -671,6 +733,7 @@ impl Shell {
                         move |this, w, cx| {
                             if this.auto_form.edit_rule == Some(i) {
                                 this.auto_form.edit_rule = None;
+                                this.auto_form.rule_presets.clear();
                                 this.set_input("auto-proc-name", "", w, cx);
                                 cx.notify();
                                 return;
@@ -678,11 +741,11 @@ impl Shell {
                             let Some(rule) = this.prefs.app_rules.get(i).cloned() else {
                                 return;
                             };
-                            this.auto_form.rule_profile = this
-                                .profile_names()
+                            this.auto_form.rule_presets = rule
+                                .presets
                                 .iter()
-                                .position(|n| *n == rule.profile)
-                                .unwrap_or(usize::MAX);
+                                .map(|x| (x.device.clone(), x.preset.clone()))
+                                .collect();
                             this.input("auto-proc-name", &rule.process, "", w, cx);
                             this.set_input("auto-proc-name", &rule.process, w, cx);
                             this.auto_form.edit_rule = Some(i);
@@ -710,15 +773,7 @@ impl Shell {
                     )),
             ));
         }
-        // ルール追加フォーム。
-        // 未選択 (usize::MAX) の既定は先頭のプロファイル。
-        let prof_sel = if prof_names.is_empty() {
-            usize::MAX
-        } else if self.auto_form.rule_profile == usize::MAX {
-            0
-        } else {
-            self.auto_form.rule_profile.min(prof_names.len() - 1)
-        };
+        // ルール追加フォーム (デバイスごとにプリセットを選ぶ)。
         let proc_in = self.input(
             "auto-proc-name",
             "",
@@ -780,21 +835,41 @@ impl Shell {
                         },
                     )),
             ))
-            .child(ui::row(
-                "前面の間に適用するプロファイル",
-                Some("対象デバイスはプロファイル側の設定どおり全部に適用します"),
+            ;
+        for (di, (did, dname, model)) in devs.iter().enumerate() {
+            let current = self.auto_form.rule_presets.get(&did.0).cloned();
+            let (labels, values, sel) = preset_items(model, current.as_deref());
+            let has_presets = labels.len() > 1;
+            let (did2, values2) = (did.clone(), values.clone());
+            rule_body = rule_body.child(ui::row(
+                format!("前面の間: {dname}").as_str(),
+                Some(if has_presets {
+                    "このデバイスのプリセットから選びます (なし = 触らない)"
+                } else {
+                    "プリセットがまだありません (デバイス画面で保存できます)"
+                }),
                 div().child(chips_row(
-                    "rule-profile",
-                    &prof_names,
-                    prof_sel,
+                    &format!("rule-preset-{di}"),
+                    &labels,
+                    sel,
                     cx,
-                    Rc::new(|this, i, cx| {
-                        this.auto_form.rule_profile = i;
+                    Rc::new(move |this, i, cx| {
+                        match values2.get(i) {
+                            Some(Some(name)) => {
+                                this.auto_form
+                                    .rule_presets
+                                    .insert(did2.0.clone(), name.clone());
+                            }
+                            _ => {
+                                this.auto_form.rule_presets.remove(&did2.0);
+                            }
+                        }
                         cx.notify();
                     }),
                 )),
-            ))
-            .child(ui::row_first(
+            ));
+        }
+        rule_body = rule_body.child(ui::row_first(
                 if editing.is_some() {
                     "ルールを更新"
                 } else {
@@ -814,30 +889,47 @@ impl Shell {
                                 this.toast("アプリ名を入力してください", true, cx);
                                 return;
                             }
-                            let names = this.profile_names();
-                            if names.is_empty() {
-                                this.toast("先にプロファイルを作成してください", true, cx);
+                            // フォームの選択を PresetRef 列へ (デバイスの機種を添える)。
+                            let devs = dev_list(this);
+                            let presets: Vec<crate::prefs::PresetRef> = this
+                                .auto_form
+                                .rule_presets
+                                .iter()
+                                .filter_map(|(did, name)| {
+                                    devs.iter()
+                                        .find(|(id, _, _)| &id.0 == did)
+                                        .map(|(_, _, model)| crate::prefs::PresetRef {
+                                            device: did.clone(),
+                                            model: model.clone(),
+                                            preset: name.clone(),
+                                        })
+                                })
+                                .collect();
+                            if presets.is_empty() {
+                                this.toast(
+                                    "デバイスのプリセットを 1 つ以上選んでください",
+                                    true,
+                                    cx,
+                                );
                                 return;
                             }
-                            let sel = if this.auto_form.rule_profile == usize::MAX {
-                                0
-                            } else {
-                                this.auto_form.rule_profile.min(names.len() - 1)
-                            };
-                            let profile = names[sel].clone();
                             if let Some(ei) = this.auto_form.edit_rule {
                                 if let Some(r) = this.prefs.app_rules.get_mut(ei) {
                                     r.process = proc;
-                                    r.profile = profile;
+                                    r.presets = presets;
+                                    // 編集したら旧プロファイル形式からは移行する。
+                                    r.profile.clear();
                                 }
                                 this.auto_form.edit_rule = None;
                             } else {
                                 this.prefs.app_rules.push(crate::prefs::AppRule {
                                     process: proc,
-                                    profile,
+                                    presets,
+                                    profile: String::new(),
                                     enabled: true,
                                 });
                             }
+                            this.auto_form.rule_presets.clear();
                             this.prefs.save();
                             this.set_input("auto-proc-name", "", w, cx);
                             cx.notify();
@@ -868,6 +960,7 @@ impl Shell {
                             cx,
                             |this, w, cx| {
                                 this.auto_form.edit_rule = None;
+                                this.auto_form.rule_presets.clear();
                                 this.set_input("auto-proc-name", "", w, cx);
                                 cx.notify();
                             },
@@ -876,7 +969,8 @@ impl Shell {
                     b
                 },
             ));
-        let pending_n: usize = self.proc_pending.iter().map(|(_, q)| q.len()).sum();
+        let pending_n: usize = self.proc_pending.iter().map(|(_, q)| q.len()).sum::<usize>()
+            + self.proc_pending_presets.len();
         let proc_trailing = (pending_n > 0)
             .then(|| ui::chip(format!("保留 {pending_n} 件"), p.warn).into_any_element());
         page = page.child(ui::card_titled("アプリ連動", "monitor", proc_trailing).child(rule_body));
@@ -900,7 +994,7 @@ impl Shell {
                             .gap(px(6.))
                             .child(ui::title("自動化"))
                             .child(ui::sub(
-                                "プロファイルはデバイスへ保存される設定のまとまりです。アプリ連動は、登録したアプリが前面にある間そのプロファイルを適用し、それ以外はデフォルトプロファイルに戻します。",
+                                "アプリ連動は、登録したアプリが前面にある間、デバイスごとに選んだプリセットを適用し、それ以外はデフォルトのプリセットに戻します。プリセットは各デバイス画面で保存できます。",
                             )),
                     )
                     .child(page),
