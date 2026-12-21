@@ -1155,6 +1155,7 @@ fn build_caps(info: &DeviceInfo, m: &MfModel) -> Capabilities {
         keyboard: None,
         lighting: vec![],
         battery: wireless,
+        lock_keys: false,
         peq: None,
         firmware_feed: None,
     }

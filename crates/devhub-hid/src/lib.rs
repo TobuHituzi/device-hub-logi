@@ -523,11 +523,28 @@ impl RealHub {
                 }
                 // 起床通知の即時復元が済んだら HubEvent::Woke で知らせ、
                 // ストア側が非同期に全読み直しする。
-                let on_woke = events.map(|ev| {
+                let on_woke = events.clone().map(|ev| {
                     let wid = id.clone();
                     Arc::new(move || ev(HubEvent::Woke(wid.clone())))
                         as Arc<dyn Fn() + Send + Sync>
                 });
+                let callbacks = hidpp::HidppCallbacks {
+                    on_lock_keys: events.clone().map(|ev| {
+                        let lid = id.clone();
+                        Arc::new(move |keys| ev(HubEvent::LockKeys(lid.clone(), keys)))
+                            as Arc<dyn Fn(LockKeys) + Send + Sync>
+                    }),
+                    on_host_switch: events.map(|ev| {
+                        let hid = id.clone();
+                        Arc::new(move |from, to| {
+                            ev(HubEvent::HostSwitchRequested {
+                                id: hid.clone(),
+                                from,
+                                to,
+                            })
+                        }) as Arc<dyn Fn(u8, u8) + Send + Sync>
+                    }),
+                };
                 Arc::new(hidpp::open(
                     dev,
                     info,
@@ -535,6 +552,7 @@ impl RealHub {
                     listener,
                     short_listener,
                     on_woke,
+                    callbacks,
                 )?)
             }
             DriverKind::Unsupported => {

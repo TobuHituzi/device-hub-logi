@@ -553,6 +553,7 @@ fn build_caps() -> Capabilities {
         keyboard: None,
         lighting: vec![],
         battery: true,
+        lock_keys: false,
         peq: None,
         firmware_feed: None,
     }

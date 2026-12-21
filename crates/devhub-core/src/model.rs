@@ -85,6 +85,35 @@ pub struct Battery {
     pub charging: bool,
 }
 
+/// ロックキーの現在状態 (HID++ 0x4220 等)。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockKeys {
+    pub num: bool,
+    pub caps: bool,
+    pub scroll: bool,
+}
+
+impl LockKeys {
+    /// ビットマップから生成する (bit0 = Num, bit1 = Caps, bit2 = Scroll)。
+    pub const fn from_bits(bits: u8) -> Self {
+        Self {
+            num: bits & 0x01 != 0,
+            caps: bits & 0x02 != 0,
+            scroll: bits & 0x04 != 0,
+        }
+    }
+
+    /// ビットマップへ変換する (bit0 = Num, bit1 = Caps, bit2 = Scroll)。
+    pub const fn bits(&self) -> u8 {
+        (self.num as u8) | ((self.caps as u8) << 1) | ((self.scroll as u8) << 2)
+    }
+
+    /// いずれかのロックキーが ON か。
+    pub const fn any_on(&self) -> bool {
+        self.num || self.caps || self.scroll
+    }
+}
+
 /// 検出されたデバイス 1 台分の名札。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceInfo {
@@ -1141,6 +1170,8 @@ pub struct Capabilities {
     pub lighting: Vec<LightArea>,
     /// バッテリーを持つ (サイドバーに残量を出すかの判定に使う)。
     pub battery: bool,
+    /// ロックキー状態 (Num / Caps / Scroll) を読める (HID++ 0x4220 等)。
+    pub lock_keys: bool,
     /// パラメトリック EQ (USB DAC 等)。`DeviceState::peq` と `Change::Peq*` が対になる。
     pub peq: Option<PeqCaps>,
     /// 公式ファームウェアの配布元 (更新通知用)。無い機種は None。
@@ -1171,6 +1202,7 @@ impl Capabilities {
             keyboard: None,
             lighting: vec![],
             battery: false,
+            lock_keys: false,
             peq: None,
             firmware_feed: None,
         }
@@ -1325,5 +1357,27 @@ impl Change {
             (Adaptive(_), Adaptive(_)) => true,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LockKeys;
+
+    #[test]
+    fn lock_keys_bits_roundtrip() {
+        assert!(!LockKeys::default().any_on());
+        assert_eq!(LockKeys::default().bits(), 0);
+        for bits in 0..8u8 {
+            let lk = LockKeys::from_bits(bits);
+            assert_eq!(lk.bits(), bits);
+            assert_eq!(lk.any_on(), bits != 0);
+        }
+        let num_only = LockKeys::from_bits(0x01);
+        assert!(num_only.num && !num_only.caps && !num_only.scroll);
+        let caps_only = LockKeys::from_bits(0x02);
+        assert!(!caps_only.num && caps_only.caps && !caps_only.scroll);
+        let scroll_only = LockKeys::from_bits(0x04);
+        assert!(!scroll_only.num && !scroll_only.caps && scroll_only.scroll);
     }
 }

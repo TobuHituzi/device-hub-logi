@@ -356,6 +356,21 @@ impl Shell {
                             cx.notify();
                         },
                     ),
+                ))
+                .child(ui::row(
+                    "マウスの接続先切替にキーボードを連動",
+                    Some("マウスで Easy-Switch の接続先を切り替えると、同じ番号の接続先へキーボードも切り替えます (キーボード側でその接続先がペアリング済みのときのみ。既定 OFF)"),
+                    ui::toggle(
+                        "host-follow",
+                        self.prefs.host_follow,
+                        cx,
+                        |this, on, cx| {
+                            this.prefs.host_follow = on;
+                            this.prefs.save();
+                            this.hub.host_follow = on;
+                            cx.notify();
+                        },
+                    ),
                 )),
         );
 

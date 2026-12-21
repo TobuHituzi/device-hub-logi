@@ -37,6 +37,8 @@ pub struct BatteryEntry {
     pub show_icon: bool,
     /// スリープ中か (ストリップでは薄く表示する)。
     pub asleep: bool,
+    /// ロックキー状態 (対応キーボードのみ Some)。
+    pub locks: Option<devhub_core::LockKeys>,
 }
 
 /// 電池残量の表示方式。
@@ -101,6 +103,24 @@ pub fn strip_visible_count(
     (visible, widths.len() - visible)
 }
 
+/// ストリップ表示用のロックキー文字列 (ON のキーだけ空白区切り)。
+pub fn lock_label(locks: Option<devhub_core::LockKeys>) -> String {
+    let Some(l) = locks else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if l.caps {
+        parts.push("Caps");
+    }
+    if l.num {
+        parts.push("Num");
+    }
+    if l.scroll {
+        parts.push("Scr");
+    }
+    parts.join(" ")
+}
+
 impl BatteryEntry {
     /// 低残量 (15% 以下・充電中でない)。
     pub fn low(&self) -> bool {
@@ -118,6 +138,23 @@ impl BatteryEntry {
         }
         if self.low() {
             s.push_str(" ⚠ 残量少");
+        }
+        if let Some(l) = self.locks {
+            let mut names = Vec::new();
+            if l.caps {
+                names.push("Caps");
+            }
+            if l.num {
+                names.push("Num");
+            }
+            if l.scroll {
+                names.push("Scroll");
+            }
+            if names.is_empty() {
+                s.push_str(" (ロック: なし)");
+            } else {
+                s.push_str(&format!(" (ロック: {})", names.join("・")));
+            }
         }
         s
     }
@@ -213,6 +250,7 @@ mod tests {
             kind: IconKind::Mouse,
             show_icon,
             asleep: false,
+            locks: None,
         }
     }
 
@@ -257,6 +295,39 @@ mod tests {
         // 1 件も入らなければ省略表示のみ。
         assert_eq!(strip_visible_count(&[500], 20, 100, 16, 8), (0, 1));
         assert_eq!(strip_visible_count(&[], 20, 100, 16, 8), (0, 0));
+    }
+
+    #[test]
+    fn lock_label_and_line() {
+        use devhub_core::LockKeys;
+        assert_eq!(lock_label(None), "");
+        assert_eq!(lock_label(Some(LockKeys::default())), "");
+        assert_eq!(
+            lock_label(Some(LockKeys {
+                num: true,
+                caps: false,
+                scroll: false,
+            })),
+            "Num"
+        );
+        assert_eq!(
+            lock_label(Some(LockKeys {
+                num: true,
+                caps: true,
+                scroll: true,
+            })),
+            "Caps Num Scr"
+        );
+
+        let mut e = entry(Some(80), true);
+        e.locks = Some(LockKeys::default());
+        assert_eq!(e.line(), "Test: 80% (ロック: なし)");
+        e.locks = Some(LockKeys {
+            num: true,
+            caps: true,
+            scroll: false,
+        });
+        assert_eq!(e.line(), "Test: 80% (ロック: Caps・Num)");
     }
 }
 
@@ -1335,6 +1406,10 @@ mod imp {
             if charge_mark(entry).is_some() {
                 w += bolt_w;
             }
+            let lock_text = super::lock_label(entry.locks);
+            if !lock_text.is_empty() {
+                w += epx(6.0, scale) + text_width(dc, &lock_text);
+            }
             w += pill_pad * 2;
             items.push(StripItem {
                 entry: entry.clone(),
@@ -1638,6 +1713,30 @@ mod imp {
                 SelectObject(dc, old_pen);
                 DeleteObject(pen as _);
             }
+            cx += bolt_w;
+        }
+        // ロックキー状態 (ON のものだけ緑で表示)。
+        let lock_text = super::lock_label(entry.locks);
+        if !lock_text.is_empty() {
+            cx += epx(6.0, scale);
+            let old = SelectObject(dc, num_font as _);
+            SetTextColor(dc, colorref(pal.green.0, pal.green.1, pal.green.2));
+            let lw = text_width(dc, &lock_text);
+            let mut rect = RECT {
+                left: cx,
+                top: oy,
+                right: cx + lw,
+                bottom: oy + row_h,
+            };
+            let text = wide(&lock_text);
+            DrawTextW(
+                dc,
+                text.as_ptr(),
+                -1,
+                &mut rect,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+            );
+            SelectObject(dc, old);
         }
     }
 
@@ -2096,6 +2195,7 @@ mod imp {
             mix(e.charging as u64);
             mix(e.asleep as u64);
             mix(e.kind as u64);
+            mix(e.locks.map(|l| l.bits()).unwrap_or(255) as u64);
         }
         hash
     }

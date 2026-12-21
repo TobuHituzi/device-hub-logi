@@ -47,11 +47,16 @@ pub const F_FEATURE_SET: u16 = 0x0001;
 pub const F_DEVICE_FW_VERSION: u16 = 0x0003;
 pub const F_DEVICE_NAME: u16 = 0x0005;
 pub const F_BATTERY_STATUS: u16 = 0x1000;
+pub const F_CHANGE_HOST: u16 = 0x1814;
+pub const F_HOSTS_INFO: u16 = 0x1815;
 pub const F_REPROG_CONTROLS_V4: u16 = 0x1B04;
+pub const F_PERSISTENT_REMAPPABLE: u16 = 0x1C00;
 pub const F_WIRELESS_DEVICE_STATUS: u16 = 0x1D4B;
 pub const F_POINTER_SPEED: u16 = 0x2205;
 pub const F_FN_INVERSION: u16 = 0x40A0;
 pub const F_K375S_FN_INVERSION: u16 = 0x40A3;
+pub const F_LOCK_KEY_STATE: u16 = 0x4220;
+pub const F_DISABLE_KEYS: u16 = 0x4521;
 
 /// 自前アプリの software ID。0 は通知用に予約。Options+ 等と応答を取り合わない値にする。
 const SW_ID: u8 = 0x07;
@@ -179,6 +184,16 @@ impl Session {
     pub fn call(&self, feature: u16, function: u8, params: &[u8]) -> HubResult<Vec<u8>> {
         let idx = self.idx(feature)?;
         self.request(idx, function, params)
+    }
+
+    /// 応答を待たない送信 (Easy-Switch 切替のようにデバイスが離脱する要求用)。
+    pub fn send_only(&self, feature_idx: u8, function: u8, params: &[u8]) -> HubResult<()> {
+        let _guard = self.req_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let func_byte = (function << 4) | SW_ID;
+        let mut body = vec![self.slot, feature_idx, func_byte];
+        body.extend_from_slice(params);
+        body.resize(19, 0);
+        self.ch.send_report(0x11, &body)
     }
 
     /// フィーチャー ID 指定の要求 (書き込み系用)。無応答 (Disconnected) の
@@ -426,6 +441,479 @@ impl Session {
             "割り当ての読み戻しが一致しない".into(),
         ))
     }
+
+    // ---------------------------------------------------------- 0x1C00 永続割り当て
+
+    /// PERSISTENT REMAPPABLE ACTION (0x1C00): 対応アクションビット (fn0, BE u16)。
+    pub fn persistent_caps(&self) -> HubResult<u16> {
+        let r = self.call(F_PERSISTENT_REMAPPABLE, 0, &[])?;
+        if r.len() < 2 {
+            return Err(HubError::Protocol("永続割り当て caps 応答が短い".into()));
+        }
+        Ok(u16::from_be_bytes([r[0], r[1]]))
+    }
+
+    /// 0x1C00 fn1: (コントロール数, ホスト数)。
+    pub fn persistent_info(&self) -> HubResult<(u8, u8)> {
+        let r = self.call(F_PERSISTENT_REMAPPABLE, 1, &[])?;
+        if r.len() < 2 {
+            return Err(HubError::Protocol("永続割り当て info 応答が短い".into()));
+        }
+        Ok((r[0], r[1]))
+    }
+
+    /// 0x1C00 fn2: 全コントロールの CID 一覧 (host 0xFF)。
+    pub fn persistent_cids(&self) -> HubResult<Vec<u16>> {
+        let (count, _) = self.persistent_info()?;
+        let mut out = Vec::new();
+        for i in 0..count.min(64) {
+            let r = self.call(F_PERSISTENT_REMAPPABLE, 2, &[i, 0xFF])?;
+            if r.len() < 2 {
+                continue;
+            }
+            out.push(u16::from_be_bytes([r[0], r[1]]));
+        }
+        Ok(out)
+    }
+
+    /// 0x1C00 fn3: 永続割り当ての読み取り。CID/host エコーを検証し、不一致は最大 3 回リトライする。
+    pub fn persistent_action(&self, cid: u16, host: u8) -> HubResult<PersistAction> {
+        let cb = cid.to_be_bytes();
+        for _ in 0..3 {
+            let r = self.call(F_PERSISTENT_REMAPPABLE, 3, &[cb[0], cb[1], host])?;
+            if r.len() < 8 {
+                return Err(HubError::Protocol("永続割り当ての応答が短い".into()));
+            }
+            let got_cid = u16::from_be_bytes([r[0], r[1]]);
+            let got_host = r[2];
+            if got_cid == cid && (host == 0xFF || got_host == host) {
+                return Ok(PersistAction {
+                    action: r[3],
+                    value: u16::from_be_bytes([r[4], r[5]]),
+                    modifier: r[6],
+                    status: r[7],
+                });
+            }
+        }
+        Err(HubError::Protocol(
+            "永続割り当ての CID/host エコーが一致しない".into(),
+        ))
+    }
+
+    /// 0x1C00 fn4: 永続割り当ての書き込み。
+    pub fn set_persistent_action(
+        &self,
+        cid: u16,
+        host: u8,
+        action: u8,
+        value: u16,
+        modifier: u8,
+    ) -> HubResult<()> {
+        let cb = cid.to_be_bytes();
+        let vb = value.to_be_bytes();
+        self.call_retry(
+            F_PERSISTENT_REMAPPABLE,
+            4,
+            &[cb[0], cb[1], host, action, vb[0], vb[1], modifier],
+        )?;
+        Ok(())
+    }
+
+    /// 0x1C00 fn5: 永続割り当てを 1 件既定値へ戻す (fn6 工場リセットは使わない)。
+    pub fn reset_persistent_action(&self, cid: u16, host: u8) -> HubResult<()> {
+        let cb = cid.to_be_bytes();
+        self.call_retry(F_PERSISTENT_REMAPPABLE, 5, &[cb[0], cb[1], host])?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------- 0x4521 キー無効化
+
+    /// DISABLE KEYS (0x4521): 対応ビットマスク (fn0)。
+    pub fn disable_keys_supported(&self) -> HubResult<u8> {
+        let r = self.call(F_DISABLE_KEYS, 0, &[])?;
+        r.first()
+            .copied()
+            .ok_or_else(|| HubError::Protocol("キー無効化 caps 応答が空".into()))
+    }
+
+    /// 0x4521 fn1: 現在の無効化ビットマスク。
+    pub fn disable_keys(&self) -> HubResult<u8> {
+        let r = self.call(F_DISABLE_KEYS, 1, &[])?;
+        r.first()
+            .copied()
+            .ok_or_else(|| HubError::Protocol("キー無効化応答が空".into()))
+    }
+
+    fn disable_keys_retry(&self) -> HubResult<u8> {
+        let r = self.call_retry(F_DISABLE_KEYS, 1, &[])?;
+        r.first()
+            .copied()
+            .ok_or_else(|| HubError::Protocol("キー無効化応答が空".into()))
+    }
+
+    /// 0x4521 fn2: 無効化ビットマスクを設定する (応答 byte0 を返す)。
+    pub fn set_disable_keys(&self, mask: u8) -> HubResult<u8> {
+        let r = self.call_retry(F_DISABLE_KEYS, 2, &[mask])?;
+        r.first()
+            .copied()
+            .ok_or_else(|| HubError::Protocol("キー無効化設定応答が空".into()))
+    }
+
+    // ---------------------------------------------------------- 0x4220 ロックキー状態
+
+    /// LOCK KEY STATE (0x4220) fn0: 現在のロックキー状態 (bit0 Num, bit1 Caps, bit2 Scroll)。
+    pub fn lock_keys(&self) -> HubResult<LockKeys> {
+        let r = self.call(F_LOCK_KEY_STATE, 0, &[])?;
+        let bits = r
+            .first()
+            .copied()
+            .ok_or_else(|| HubError::Protocol("ロックキー応答が空".into()))?;
+        Ok(LockKeys::from_bits(bits))
+    }
+
+    // ---------------------------------------------------------- 0x1814 / 0x1815 Easy-Switch
+
+    /// CHANGE HOST (0x1814) fn0: (ホスト数, 現在のホスト)。
+    pub fn host_info(&self) -> HubResult<(u8, u8)> {
+        let r = self.call(F_CHANGE_HOST, 0, &[])?;
+        if r.len() < 2 {
+            return Err(HubError::Protocol("ホスト情報応答が短い".into()));
+        }
+        Ok((r[0], r[1]))
+    }
+
+    /// HOSTS INFO (0x1815) fn1: 指定スロットがペアリング済みか。
+    /// 名前が入っている場合もペアリング済みとして扱う (status=0 でも名前が残る機種がある)。
+    /// 明示的に status=0 かつ name_len=0 のときだけ Ok(false) (未接続)。
+    pub fn host_slot_paired(&self, host: u8) -> HubResult<bool> {
+        for _ in 0..3 {
+            let r = self.call(F_HOSTS_INFO, 1, &[host])?;
+            if r.len() < 5 {
+                return Err(HubError::Protocol("ホスト状態応答が短い".into()));
+            }
+            if r[0] != host {
+                continue;
+            }
+            let status = r[1];
+            let name_len = r[4];
+            if status == 1 || name_len > 0 {
+                return Ok(true);
+            }
+            if status == 0 && name_len == 0 {
+                return Ok(false);
+            }
+            return Err(HubError::Protocol(format!(
+                "不明なホスト状態: status={status}, name_len={name_len}"
+            )));
+        }
+        Err(HubError::Protocol(
+            "ホスト状態の host エコーが一致しない".into(),
+        ))
+    }
+
+    /// HOSTS INFO (0x1815) fn1/fn3: 指定スロットのホスト名 (14B 分割)。失敗・空は None。
+    pub fn host_name(&self, host: u8) -> Option<String> {
+        let info = self.call(F_HOSTS_INFO, 1, &[host]).ok()?;
+        if info.len() < 5 || info[0] != host {
+            return None;
+        }
+        let total = info[4] as usize;
+        if total == 0 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(total.min(128));
+        let mut offset = 0usize;
+        while offset < total && offset < 128 {
+            let chunk = self.call(F_HOSTS_INFO, 3, &[host, offset as u8]).ok()?;
+            if chunk.len() < 3 || chunk[0] != host {
+                return None;
+            }
+            let data = &chunk[2..];
+            let take = data.len().min(total - offset);
+            if take == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&data[..take]);
+            offset += take;
+        }
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        let name = String::from_utf8_lossy(&bytes)
+            .trim_matches(char::from(0))
+            .trim()
+            .to_string();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// CHANGE HOST (0x1814) fn1: 切替送信のみ (デバイスは離脱するため応答待ちしない)。
+    pub fn send_switch_host(&self, host: u8) -> HubResult<()> {
+        let idx = self.idx(F_CHANGE_HOST)?;
+        self.send_only(idx, 1, &[host])
+    }
+
+    /// ガード付き接続先切替。範囲外・未ペアリング・状態確認失敗では絶対に送信しない。
+    pub fn switch_host_guarded(&self, target: u8) -> HubResult<()> {
+        let (count, current) = self.host_info()?;
+        if target >= count {
+            return Err(HubError::Invalid(format!(
+                "接続先{}は範囲外です (台数 {count})",
+                target as usize + 1
+            )));
+        }
+        if target == current {
+            return Ok(());
+        }
+        if self.has(F_HOSTS_INFO) {
+            match self.host_slot_paired(target) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(HubError::Invalid(format!(
+                        "接続先{}は未接続のため切り替えられません",
+                        target as usize + 1
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.send_switch_host(target)
+    }
+}
+
+/// 0x1C00 fn3 の永続割り当て 1 件。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PersistAction {
+    pub action: u8,
+    pub value: u16,
+    pub modifier: u8,
+    pub status: u8,
+}
+
+/// 0x1C00 のキャッシュ。
+#[derive(Clone, Debug)]
+struct PersistState {
+    caps: u16,
+    host_count: u8,
+    cids: Vec<u16>,
+    actions: BTreeMap<u16, PersistAction>,
+}
+
+/// 0x1814 / 0x1815 のキャッシュ。
+#[derive(Clone, Debug)]
+struct HostState {
+    host_count: u8,
+    /// 各スロット (0..host_count) の (ペアリング名, 明示的に未接続か)。
+    slots: Vec<(Option<String>, bool)>,
+}
+
+/// 0x4521 の対応キー定義 (bit, setting id, 表示名)。
+const DISABLE_KEY_SPECS: &[(u8, &str, &str)] = &[
+    (0x01, "disable_caps", "Caps Lock を無効化"),
+    (0x02, "disable_num", "Num Lock を無効化"),
+    (0x04, "disable_scroll", "Scroll Lock を無効化"),
+    (0x08, "disable_insert", "Insert を無効化"),
+    (0x10, "disable_win", "Win キーを無効化"),
+];
+
+fn disable_key_bit(id: &str) -> Option<u8> {
+    DISABLE_KEY_SPECS
+        .iter()
+        .find(|(_, sid, _)| *sid == id)
+        .map(|(bit, _, _)| *bit)
+}
+
+fn apply_disable_bit(current: u8, bit: u8, on: bool) -> u8 {
+    if on {
+        current | bit
+    } else {
+        current & !bit
+    }
+}
+
+/// 永続割り当ての読み取り値 (action, value, status) → 選択肢の値 (i64)。
+/// status bit0 が 0 なら既定 (0)、action == 0 なら無効 (-1)、それ以外は (action << 16) | value。
+fn persist_encode(action: u8, value: u16, status: u8) -> i64 {
+    if status & 0x01 == 0 {
+        0
+    } else if action == 0 {
+        -1
+    } else {
+        ((action as i64) << 16) | (value as i64)
+    }
+}
+
+/// 永続割り当ての選択肢の値 (i64) → 書き込み内容 (None = fn5 リセット、Some((action, value)) = fn4)。
+fn persist_decode(choice: i64) -> HubResult<Option<(u8, u16)>> {
+    if choice == 0 {
+        return Ok(None);
+    }
+    if choice == -1 {
+        return Ok(Some((0, 0)));
+    }
+    if choice < 0 || choice > 0x00FF_FFFF {
+        return Err(HubError::Invalid(format!(
+            "永続割り当ての値が不正です: {choice}"
+        )));
+    }
+    let action = ((choice >> 16) & 0xFF) as u8;
+    let value = (choice & 0xFFFF) as u16;
+    if action > 9 || (action == 0 && value != 0) {
+        return Err(HubError::Invalid(format!(
+            "永続割り当てのアクションが不正です: action={action}, value={value:04X}"
+        )));
+    }
+    Ok(Some((action, value)))
+}
+
+/// 0x1C00 caps ビットに対するアクション種別の許可判定。
+fn persist_action_allowed(caps: u16, action: u8) -> bool {
+    match action {
+        0 => true,
+        1..=9 => (caps & (1u16 << (action - 1))) != 0,
+        _ => false,
+    }
+}
+
+/// 書き込み後の fn3 読み戻しが選択値と一致するか。
+fn persist_matches(choice: i64, got: &PersistAction) -> bool {
+    if choice == 0 {
+        got.status & 0x01 == 0
+    } else if choice == -1 {
+        got.action == 0
+    } else {
+        let action = ((choice >> 16) & 0xFF) as u8;
+        let value = (choice & 0xFFFF) as u16;
+        got.action == action && got.value == value
+    }
+}
+
+/// 永続割り当てのキーボード選択肢 (HID usage page 7)。
+fn persist_keyboard_options() -> Vec<ChoiceOpt> {
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<ChoiceOpt>, usage: u16, name: &str| {
+        out.push(ChoiceOpt::new(
+            (1i64 << 16) | (usage as i64),
+            format!("キー: {name}"),
+        ));
+    };
+    for usage in 0x04u16..=0x1D {
+        let ch = (b'A' + (usage - 0x04) as u8) as char;
+        push(&mut out, usage, &ch.to_string());
+    }
+    for usage in 0x1Eu16..=0x26 {
+        let ch = (b'1' + (usage - 0x1E) as u8) as char;
+        push(&mut out, usage, &ch.to_string());
+    }
+    for &(usage, name) in &[
+        (0x27u16, "0"),
+        (0x28, "Enter"),
+        (0x29, "Esc"),
+        (0x2A, "Backspace"),
+        (0x2B, "Tab"),
+        (0x2C, "Space"),
+        (0x2D, "-"),
+        (0x2E, "="),
+        (0x2F, "["),
+        (0x30, "]"),
+        (0x31, "\\"),
+        (0x33, ";"),
+        (0x34, "'"),
+        (0x35, "`"),
+        (0x36, ","),
+        (0x37, "."),
+        (0x38, "/"),
+        (0x39, "Caps Lock"),
+    ] {
+        push(&mut out, usage, name);
+    }
+    for i in 0..12u16 {
+        push(&mut out, 0x3A + i, &format!("F{}", i + 1));
+    }
+    for &(usage, name) in &[
+        (0x46u16, "PrintScreen"),
+        (0x47, "Scroll Lock"),
+        (0x48, "Pause"),
+        (0x49, "Insert"),
+        (0x4A, "Home"),
+        (0x4B, "PageUp"),
+        (0x4C, "Delete"),
+        (0x4D, "End"),
+        (0x4E, "PageDown"),
+        (0x4F, "Right"),
+        (0x50, "Left"),
+        (0x51, "Down"),
+        (0x52, "Up"),
+        (0x53, "NumLock"),
+        (0x54, "テンキー /"),
+        (0x55, "テンキー *"),
+        (0x56, "テンキー -"),
+        (0x57, "テンキー +"),
+        (0x58, "Enter(テンキー)"),
+    ] {
+        push(&mut out, usage, name);
+    }
+    for i in 0..9u16 {
+        push(&mut out, 0x59 + i, &format!("テンキー{}", i + 1));
+    }
+    for &(usage, name) in &[
+        (0x62u16, "テンキー0"),
+        (0x63, "テンキー."),
+        (0xE0, "左Ctrl"),
+        (0xE1, "左Shift"),
+        (0xE2, "左Alt"),
+        (0xE3, "左Win"),
+        (0xE4, "右Ctrl"),
+        (0xE5, "右Shift"),
+        (0xE6, "右Alt"),
+        (0xE7, "右Win"),
+    ] {
+        push(&mut out, usage, name);
+    }
+    out
+}
+
+/// 0x1C00 caps と現在値から UI 用の選択肢一覧を作る。
+fn persist_options_for(caps: u16, current: Option<&PersistAction>) -> Vec<ChoiceOpt> {
+    let mut opts = vec![ChoiceOpt::new(0, "既定"), ChoiceOpt::new(-1, "無効")];
+    if caps & (1 << 1) != 0 {
+        for (mask, name) in [
+            (0x0001u16, "左ボタン"),
+            (0x0002, "右ボタン"),
+            (0x0004, "中ボタン"),
+            (0x0008, "戻るボタン"),
+            (0x0010, "進むボタン"),
+            (0x2000, "DPI切替ボタン"),
+        ] {
+            opts.push(ChoiceOpt::new(
+                (2i64 << 16) | (mask as i64),
+                format!("マウス: {name}"),
+            ));
+        }
+    }
+    if caps & (1 << 5) != 0 {
+        opts.push(ChoiceOpt::new((6i64 << 16) | 0x4000, "横スクロール左"));
+        opts.push(ChoiceOpt::new((6i64 << 16) | 0x8000, "横スクロール右"));
+    }
+    if caps & (1 << 0) != 0 {
+        opts.extend(persist_keyboard_options());
+    }
+    if let Some(cur) = current.filter(|a| a.status & 0x01 != 0) {
+        let enc = persist_encode(cur.action, cur.value, cur.status);
+        let label = format!(
+            "現在 (action {} / value {:04X} / 修飾 {:02X})",
+            cur.action, cur.value, cur.modifier
+        );
+        if cur.modifier != 0 {
+            if let Some(existing) = opts.iter_mut().find(|o| o.value == enc) {
+                existing.label = label;
+            } else {
+                opts.push(ChoiceOpt::new(enc, label));
+            }
+        } else if !opts.iter().any(|o| o.value == enc) {
+            opts.push(ChoiceOpt::new(enc, label));
+        }
+    }
+    opts
 }
 
 /// fn3 のフラグバイトにおける divert の読み替え。bit0 が
@@ -537,11 +1025,28 @@ pub fn probe_slot(ch: &Arc<Channel>, slot: u8) -> Option<ProbedDevice> {
 
 // ------------------------------------------------------------------ ドライバ
 
+/// 追加通知のコールバック。
+#[derive(Default)]
+pub struct HidppCallbacks {
+    pub on_lock_keys: Option<Arc<dyn Fn(LockKeys) + Send + Sync>>,
+    pub on_host_switch: Option<Arc<dyn Fn(u8, u8) + Send + Sync>>,
+}
+
 pub struct HidppDriver {
     session: Arc<Session>,
     info: Mutex<DeviceInfo>,
     /// 0x1B04 のコントロール一覧 (open 時に 1 回だけ読む。無ければ空)。
     controls: Vec<ReprogControl>,
+    /// 0x1C00 の永続割り当てキャッシュ (非対応・取得失敗は None)。
+    persist: Mutex<Option<PersistState>>,
+    /// 0x4521 の対応キービットマスク (非対応・取得失敗は None)。
+    disable_keys_supported: Option<u8>,
+    /// 0x4220 ロックキー状態があるか。
+    has_lock_keys: bool,
+    /// 0x4220 ロックキー状態のキャッシュ (リスナースレッドと共有)。
+    lock_keys: Arc<Mutex<Option<LockKeys>>>,
+    /// 0x1814 / 0x1815 の Easy-Switch キャッシュ (非対応・取得失敗は None)。
+    hosts: Option<HostState>,
     /// マウスボタンへのキー割り当て (割り当て元 CID → 疑似タスク ID)。
     /// 割り当てたキーはファーム側に残らない情報なのでドライバが保持し、
     /// read() でファームの報告 (割り当て先 = 自分自身 + divert) と
@@ -653,20 +1158,56 @@ fn is_divert_frame(f: &[u8], slot: u8, reprog_idx: Option<u8>) -> bool {
     f.len() >= 4 && f[0] == 0x11 && f[1] == slot && reprog_idx == Some(f[2]) && f[3] == 0x00
 }
 
+/// ロックキー状態通知フレームか (`0x4220` の function 0 通知、sw_id 0)。
+fn lock_keys_frame(f: &[u8], slot: u8, lock_idx: Option<u8>) -> Option<LockKeys> {
+    if f.len() >= 5 && f[0] == 0x11 && f[1] == slot && lock_idx == Some(f[2]) && f[3] == 0x00 {
+        Some(LockKeys::from_bits(f[4]))
+    } else {
+        None
+    }
+}
+
+/// ホスト切替要求通知フレームか (`0x1814` の function 0 通知、sw_id 0、from != to)。
+fn host_switch_frame(f: &[u8], slot: u8, change_host_idx: Option<u8>) -> Option<(u8, u8)> {
+    if f.len() >= 6
+        && f[0] == 0x11
+        && f[1] == slot
+        && change_host_idx == Some(f[2])
+        && f[3] == 0x00
+        && f[4] != f[5]
+    {
+        Some((f[4], f[5]))
+    } else {
+        None
+    }
+}
+
+/// 通知リスナーが扱う feature index と共有状態。
+struct ListenerCfg {
+    reprog_idx: Option<u8>,
+    status_idx: Option<u8>,
+    lock_idx: Option<u8>,
+    change_host_idx: Option<u8>,
+    lock_cache: Arc<Mutex<Option<LockKeys>>>,
+    on_lock_keys: Option<Arc<dyn Fn(LockKeys) + Send + Sync>>,
+    on_host_switch: Option<Arc<dyn Fn(u8, u8) + Send + Sync>>,
+}
+
 /// 通知の受信スレッド。要求用のハンドルとは別のハンドルで
 /// 読む (Windows の HID 入力は全ハンドルへ配信されるため、要求の応答を
 /// 奪わない。2026-11-20 の logidiv 実機確認でも、アプリ稼働中に別
 /// ハンドルで通知が読めた)。
 /// - 起床通知 (0x1D4B function 0 / レシーバー 0x41) は即時復元へ。
+/// - 0x4220 function 0 通知 (ロックキー状態変化) はキャッシュ更新 + コールバック。
+/// - 0x1814 function 0 通知 (ホスト切替要求) はコールバック。
 /// - 0x1B04 の function 0 通知 (divertedButtonsEvent: 押下中 CID の
 ///   u16 リスト) は差分にして押下/解放イベントをキューへ積む。
-/// short コレクション側は reprog/status の index を None で渡し、
+/// short コレクション側は reprog/status/lock/change_host の index を None で渡し、
 /// 0x41 だけを拾う。
 fn divert_listener(
     dev: hidapi::HidDevice,
     slot: u8,
-    reprog_idx: Option<u8>,
-    status_idx: Option<u8>,
+    cfg: ListenerCfg,
     events: Arc<Mutex<VecDeque<DivertEvent>>>,
     wake: Arc<WakeShared>,
     stop: Arc<AtomicBool>,
@@ -682,11 +1223,31 @@ fn divert_listener(
             continue;
         }
         let f = &buf[..n];
-        if is_wake_frame(f, slot, status_idx) {
+        if is_wake_frame(f, slot, cfg.status_idx) {
             wake.handle_wake();
             continue;
         }
-        if !is_divert_frame(f, slot, reprog_idx) {
+        if let Some(keys) = lock_keys_frame(f, slot, cfg.lock_idx) {
+            let changed = {
+                let mut cache = cfg.lock_cache.lock().unwrap_or_else(|p| p.into_inner());
+                let prev_keys = *cache;
+                *cache = Some(keys);
+                prev_keys != Some(keys)
+            };
+            if changed {
+                if let Some(cb) = &cfg.on_lock_keys {
+                    cb(keys);
+                }
+            }
+            continue;
+        }
+        if let Some((from, to)) = host_switch_frame(f, slot, cfg.change_host_idx) {
+            if let Some(cb) = &cfg.on_host_switch {
+                cb(from, to);
+            }
+            continue;
+        }
+        if !is_divert_frame(f, slot, cfg.reprog_idx) {
             continue;
         }
         let mut now = Vec::new();
@@ -769,6 +1330,7 @@ pub fn open(
     listener_dev: Option<hidapi::HidDevice>,
     short_listener_dev: Option<hidapi::HidDevice>,
     on_woke: Option<Arc<dyn Fn() + Send + Sync>>,
+    callbacks: HidppCallbacks,
 ) -> HubResult<HidppDriver> {
     // HID++ long レポートは report ID 込みで 20B (他のドライバの 65B と同じ数え方)。
     let ch = Arc::new(Channel::open(dev, 20, 20));
@@ -788,6 +1350,11 @@ pub fn open(
         session,
         info: Mutex::new(info),
         controls: Vec::new(),
+        persist: Mutex::new(None),
+        disable_keys_supported: None,
+        has_lock_keys: false,
+        lock_keys: Arc::new(Mutex::new(None)),
+        hosts: None,
         key_assign: Mutex::new(HashMap::new()),
         events: Arc::new(Mutex::new(VecDeque::new())),
         wake,
@@ -832,38 +1399,119 @@ pub fn open(
         }
         drv.controls = controls;
     }
+    // 0x1C00: 永続割り当ての初期読み (失敗しても open は落とさない)。
+    if drv.session.has(F_PERSISTENT_REMAPPABLE) {
+        if let (Ok(pcaps), Ok((_count, host_count)), Ok(cids)) = (
+            drv.session.persistent_caps(),
+            drv.session.persistent_info(),
+            drv.session.persistent_cids(),
+        ) {
+            if !cids.is_empty() {
+                let mut actions = BTreeMap::new();
+                for &cid in &cids {
+                    if let Ok(a) = drv.session.persistent_action(cid, 0xFF) {
+                        actions.insert(cid, a);
+                    }
+                }
+                *drv.persist.lock().unwrap_or_else(|p| p.into_inner()) = Some(PersistState {
+                    caps: pcaps,
+                    host_count,
+                    cids,
+                    actions,
+                });
+            }
+        }
+    }
+    // 0x4521: キー無効化の対応マスクをキャッシュ。
+    if drv.session.has(F_DISABLE_KEYS) {
+        drv.disable_keys_supported = drv.session.disable_keys_supported().ok();
+    }
+    // 0x4220: ロックキー状態の初期読み。
+    drv.has_lock_keys = drv.session.has(F_LOCK_KEY_STATE);
+    let initial_lock_keys = if drv.has_lock_keys {
+        drv.session.lock_keys().ok()
+    } else {
+        None
+    };
+    if let Some(lk) = initial_lock_keys {
+        *drv.lock_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(lk);
+    }
+    // 0x1814 / 0x1815: Easy-Switch のホスト数と名前をキャッシュ (0x1814 の台数を信頼)。
+    if drv.session.has(F_CHANGE_HOST) {
+        if let Ok((host_count, _current)) = drv.session.host_info() {
+            if host_count > 0 {
+                let has_info = drv.session.has(F_HOSTS_INFO);
+                let mut slots = Vec::with_capacity(host_count as usize);
+                for h in 0..host_count {
+                    if has_info {
+                        let name = drv.session.host_name(h);
+                        let empty = matches!(drv.session.host_slot_paired(h), Ok(false));
+                        slots.push((name, empty));
+                    } else {
+                        slots.push((None, false));
+                    }
+                }
+                drv.hosts = Some(HostState { host_count, slots });
+            }
+        }
+    }
     // 通知リスナーを張る。divert イベント (割り当て先の動作はホスト側が
     // 実行する。キーボードの特殊キーとマウスボタンのキー割り当てが対象) と
-    // 起床通知 (0x1D4B / 0x41) の両方を拾う。controls が空でも、睡眠中に
-    // 開いて feature index が引けなくても張る — 0x41 は index 不要で、
-    // 起床後の書き戻しはその時点で feature 表を引き直して行える。
+    // 起床通知 (0x1D4B / 0x41)・ロックキー通知 (0x4220)・ホスト切替通知
+    // (0x1814) を拾う。controls が空でも、睡眠中に開いて feature index が
+    // 引けなくても張る — 0x41 は index 不要で、起床後の書き戻しはその時点で
+    // feature 表を引き直して行える。
     // リスナー用ハンドルが無い場合は通知が届かないだけで、起床検知は
     // ポーリング (保険) に落ちる。
     let kind = drv.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
-    let (reprog_idx, status_idx) = match drv.session.feature_map() {
+    let (reprog_idx, status_idx, lock_idx, change_host_idx) = match drv.session.feature_map() {
         Ok(map) => (
             map.get(&F_REPROG_CONTROLS_V4).copied(),
             map.get(&F_WIRELESS_DEVICE_STATUS).copied(),
+            map.get(&F_LOCK_KEY_STATE).copied(),
+            map.get(&F_CHANGE_HOST).copied(),
         ),
-        Err(_) => (None, None),
+        Err(_) => (None, None, None, None),
     };
+    let on_lock_init = callbacks.on_lock_keys.clone();
     if let Some(ldev) = listener_dev {
         let events = drv.events.clone();
         let stop = drv.listener_stop.clone();
         let wake = drv.wake.clone();
+        let cfg = ListenerCfg {
+            reprog_idx,
+            status_idx,
+            lock_idx,
+            change_host_idx,
+            lock_cache: drv.lock_keys.clone(),
+            on_lock_keys: callbacks.on_lock_keys,
+            on_host_switch: callbacks.on_host_switch,
+        };
         drv.listener = Some(std::thread::spawn(move || {
-            divert_listener(ldev, slot, reprog_idx, status_idx, events, wake, stop)
+            divert_listener(ldev, slot, cfg, events, wake, stop)
         }));
     }
     if let Some(sdev) = short_listener_dev {
-        // short コレクション (usage 1) は 0x41 専用。divert と 0x1D4B は
-        // long コレクション側で拾う。
+        // short コレクション (usage 1) は 0x41 専用。その他は long 側で拾う。
         let events = drv.events.clone();
         let stop = drv.listener_stop.clone();
         let wake = drv.wake.clone();
+        let cfg = ListenerCfg {
+            reprog_idx: None,
+            status_idx: None,
+            lock_idx: None,
+            change_host_idx: None,
+            lock_cache: drv.lock_keys.clone(),
+            on_lock_keys: None,
+            on_host_switch: None,
+        };
         drv.short_listener = Some(std::thread::spawn(move || {
-            divert_listener(sdev, slot, None, None, events, wake, stop)
+            divert_listener(sdev, slot, cfg, events, wake, stop)
         }));
+    }
+    // 初期のロックキー状態を通知しておく (最初の変化を待たずにトレイへ出す)。
+    if let (Some(lk), Some(cb)) = (initial_lock_keys, on_lock_init) {
+        cb(lk);
     }
     // Fロック固定の監視スレッド (キーボード + Fn 切替がある場合だけ)。
     // 固定が無効な間は周期が空回りするだけで、デバイスには触らない。
@@ -1063,12 +1711,13 @@ impl DeviceDriver for HidppDriver {
     fn caps(&self) -> Capabilities {
         let mut caps = Capabilities::empty();
         caps.battery = self.session.has(F_BATTERY_STATUS);
+        caps.lock_keys = self.has_lock_keys;
+        let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
         if self.session.fn_feature().is_some() {
             let mut s = SettingSpec::toggle("fn_swap", section::KEYBOARD, "Fnキー切替");
             s.help = Some("ON で F1〜F12 を Fn なしで使います (メディアキーは Fn 同時押し)".into());
             caps.settings.push(s);
             // Fロック固定はキーボード専用 (Fロックキー自体がキーボードのキー)。
-            let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
             if kind == DeviceKind::Keyboard {
                 let mut p = SettingSpec::toggle("fn_lock_pin", section::KEYBOARD, "Fロック固定");
                 p.help = Some(
@@ -1076,6 +1725,16 @@ impl DeviceDriver for HidppDriver {
                         .into(),
                 );
                 caps.settings.push(p);
+            }
+        }
+        // 0x4521: キー無効化 (対応ビットのみ)。
+        if let Some(sup) = self.disable_keys_supported {
+            for &(bit, id, label) in DISABLE_KEY_SPECS {
+                if sup & bit != 0 {
+                    let mut s = SettingSpec::toggle(id, section::KEYBOARD, label);
+                    s.help = Some("デバイス側でこのキーを無効にします".into());
+                    caps.settings.push(s);
+                }
             }
         }
         if self.session.has(F_POINTER_SPEED) {
@@ -1089,11 +1748,38 @@ impl DeviceDriver for HidppDriver {
                 "倍",
             ));
         }
+        // 0x1814 / 0x1815: 接続先切替 (Easy-Switch)。
+        if let Some(hs) = &self.hosts {
+            let options = (0..hs.host_count)
+                .map(|h| {
+                    let mut label = format!("接続先{}", h + 1);
+                    if let Some((name, empty)) = hs.slots.get(h as usize) {
+                        if let Some(n) = name {
+                            label.push_str(&format!(" ({n})"));
+                        } else if *empty {
+                            label.push_str(" (未接続)");
+                        }
+                    }
+                    ChoiceOpt::new(h as i64, label)
+                })
+                .collect();
+            let mut s = SettingSpec::choice(
+                "host_switch",
+                section::CONNECTION,
+                "接続先 (Easy-Switch)",
+                options,
+            );
+            s.help = Some("ペアリング済みの別の PC へ切り替えます".into());
+            s.confirm = Some(
+                "切り替えると、このデバイスはこの PC から切断されます。戻るには本体側の Easy-Switch ボタン/キーで操作してください。"
+                    .into(),
+            );
+            caps.settings.push(s);
+        }
         // ボタン・キーの割り当て (0x1B04)。選択肢は自機のコントロール一覧 +
         // 「既定」。値 = 割り当て先の CID (0 = 既定)。キーボードの divert
         // 可能なキーには「無効」(-1) も出す (divert してホストが飲み込む)。
         if !self.controls.is_empty() {
-            let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
             let sec = if kind == DeviceKind::Keyboard {
                 section::KEYBOARD
             } else {
@@ -1137,6 +1823,33 @@ impl DeviceDriver for HidppDriver {
                 caps.settings.push(s);
             }
         }
+        // 0x1C00: 永続割り当て (デバイス本体に保存)。
+        if let Some(ps) = self
+            .persist
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let sec = if kind == DeviceKind::Keyboard {
+                section::KEYBOARD
+            } else {
+                section::CLICK
+            };
+            for &cid in &ps.cids {
+                let opts = persist_options_for(ps.caps, ps.actions.get(&cid));
+                let mut s = SettingSpec::choice(
+                    &format!("persist_{cid:04x}"),
+                    sec,
+                    &format!("{} の永続割り当て", control_label(cid)),
+                    opts,
+                );
+                s.help = Some(
+                    "デバイス本体に保存される永続割り当てです。このアプリがない PC でも有効です。すべての接続先スロットに同じ割り当てを書き込みます。一時的な割り当て (キー割り当て等) が有効な間はそちらが優先されます。"
+                        .into(),
+                );
+                caps.settings.push(s);
+            }
+        }
         caps
     }
 
@@ -1154,6 +1867,36 @@ impl DeviceDriver for HidppDriver {
             // 前の値を保つ — 睡眠中の部分的な読みで消さない)。
             self.wake.remember_pointer_speed(v);
             settings.insert("pointer_speed".to_string(), SettingValue::Num(v));
+        }
+        if let Some(sup) = self.disable_keys_supported {
+            if let Ok(mask) = self.session.disable_keys() {
+                for &(bit, id, _) in DISABLE_KEY_SPECS {
+                    if sup & bit != 0 {
+                        settings.insert(id.to_string(), SettingValue::Bool(mask & bit != 0));
+                    }
+                }
+            }
+        }
+        if self.hosts.is_some() {
+            if let Ok((_count, current)) = self.session.host_info() {
+                settings.insert("host_switch".to_string(), SettingValue::Choice(current as i64));
+            }
+        }
+        let persist_cids = self
+            .persist
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|ps| ps.cids.clone())
+            .unwrap_or_default();
+        for cid in persist_cids {
+            if let Ok(a) = self.session.persistent_action(cid, 0xFF) {
+                let choice = persist_encode(a.action, a.value, a.status);
+                settings.insert(format!("persist_{cid:04x}"), SettingValue::Choice(choice));
+                if let Some(ps) = self.persist.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                    ps.actions.insert(cid, a);
+                }
+            }
         }
         let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
         for c in &self.controls {
@@ -1225,6 +1968,93 @@ impl DeviceDriver for HidppDriver {
                     }
                     r
                 }
+                "host_switch" => {
+                    let choice = value.as_choice();
+                    if !(0..=254).contains(&choice) {
+                        return Err(HubError::Invalid(format!(
+                            "接続先の値が不正です: {choice}"
+                        )));
+                    }
+                    self.session.switch_host_guarded(choice as u8)
+                }
+                id_str if disable_key_bit(id_str).is_some() => {
+                    let bit = disable_key_bit(id_str).unwrap();
+                    let sup = self
+                        .disable_keys_supported
+                        .ok_or(HubError::Unsupported("キー無効化"))?;
+                    if sup & bit == 0 {
+                        return Err(HubError::Unsupported("そのキーの無効化"));
+                    }
+                    let on = value.as_bool();
+                    for _ in 0..3 {
+                        let cur = self.session.disable_keys_retry()?;
+                        let next = apply_disable_bit(cur, bit, on);
+                        self.session.set_disable_keys(next)?;
+                        let got = self.session.disable_keys()?;
+                        if (got & bit != 0) == on {
+                            return Ok(());
+                        }
+                    }
+                    Err(HubError::Protocol(
+                        "キー無効化の読み戻しが一致しない".into(),
+                    ))
+                }
+                id_str if id_str.starts_with("persist_") => {
+                    let cid = id_str
+                        .strip_prefix("persist_")
+                        .and_then(|h| u16::from_str_radix(h, 16).ok())
+                        .ok_or(HubError::Unsupported("永続割り当て"))?;
+                    let (pcaps, host_count) = {
+                        let guard = self.persist.lock().unwrap_or_else(|p| p.into_inner());
+                        let ps = guard
+                            .as_ref()
+                            .ok_or(HubError::Unsupported("永続割り当て"))?;
+                        if !ps.cids.contains(&cid) {
+                            return Err(HubError::Unsupported("永続割り当て CID"));
+                        }
+                        (ps.caps, ps.host_count)
+                    };
+                    let choice = value.as_choice();
+                    let decoded = persist_decode(choice)?;
+                    if let Some((action, _)) = decoded {
+                        if !persist_action_allowed(pcaps, action) {
+                            return Err(HubError::Invalid(format!(
+                                "このデバイスはアクション種別 {action} に対応していません"
+                            )));
+                        }
+                    }
+                    let targets: Vec<u8> = if host_count == 0 {
+                        vec![0xFF]
+                    } else {
+                        (0..host_count).collect()
+                    };
+                    for _ in 0..3 {
+                        for &h in &targets {
+                            match decoded {
+                                None => self.session.reset_persistent_action(cid, h)?,
+                                Some((action, val)) => {
+                                    self.session
+                                        .set_persistent_action(cid, h, action, val, 0)?;
+                                }
+                            }
+                        }
+                        let got = self.session.persistent_action(cid, 0xFF)?;
+                        if persist_matches(choice, &got) {
+                            if let Some(ps) = self
+                                .persist
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_mut()
+                            {
+                                ps.actions.insert(cid, got);
+                            }
+                            return Ok(());
+                        }
+                    }
+                    Err(HubError::Protocol(
+                        "永続割り当ての読み戻しが一致しない".into(),
+                    ))
+                }
                 _ => {
                     // reprog_{cid:04x} = ボタン・キーの割り当て変更。
                     let cid = id
@@ -1290,6 +2120,25 @@ impl DeviceDriver for HidppDriver {
 
     fn battery(&self) -> HubResult<Battery> {
         self.session.battery()
+    }
+
+    fn lock_keys(&self) -> HubResult<LockKeys> {
+        if !self.has_lock_keys {
+            return Err(HubError::Unsupported("lock_keys"));
+        }
+        match self.session.lock_keys() {
+            Ok(lk) => {
+                *self.lock_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(lk);
+                Ok(lk)
+            }
+            Err(e) => {
+                if let Some(cached) = *self.lock_keys.lock().unwrap_or_else(|p| p.into_inner()) {
+                    Ok(cached)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 
     fn take_divert_events(&self) -> Vec<DivertEvent> {
@@ -1750,5 +2599,284 @@ mod tests {
         // 保存値が無ければ書き込みはせず、後段リロードの通知だけ出す。
         assert_eq!(ch.mock_sent().len(), base);
         assert_eq!(*woke_count.lock().unwrap(), 1);
+    }
+
+    // ---------------------------------------------------------- Feature 1 テスト
+
+    #[test]
+    fn persist_encode_decode_roundtrip() {
+        assert_eq!(persist_encode(2, 0x0010, 0x00), 0); // status bit0 == 0 → 既定
+        assert_eq!(persist_encode(0, 0x0000, 0x01), -1); // Empty → 無効
+        assert_eq!(persist_encode(2, 0x0010, 0x01), (2 << 16) | 0x0010);
+        assert_eq!(persist_encode(6, 0x4000, 0x01), (6 << 16) | 0x4000);
+        assert_eq!(persist_encode(1, 0x0006, 0x01), (1 << 16) | 0x0006);
+
+        assert_eq!(persist_decode(0).unwrap(), None);
+        assert_eq!(persist_decode(-1).unwrap(), Some((0, 0)));
+        assert_eq!(persist_decode((2 << 16) | 0x0010).unwrap(), Some((2, 0x0010)));
+        assert_eq!(persist_decode((6 << 16) | 0x8000).unwrap(), Some((6, 0x8000)));
+        assert!(persist_decode(-2).is_err());
+        assert!(persist_decode(1 << 24).is_err());
+        assert!(persist_decode(10 << 16).is_err());
+        assert!(persist_decode(0x0001).is_err()); // action 0 with non-zero value
+    }
+
+    #[test]
+    fn persist_action_caps_bit_check() {
+        // MX Ergo caps = 0x0023 (bit0 keyboard, bit1 mouse, bit5 horiz roller)
+        let caps = 0x0023u16;
+        assert!(persist_action_allowed(caps, 0)); // Empty always ok
+        assert!(persist_action_allowed(caps, 1)); // keyboard bit0
+        assert!(persist_action_allowed(caps, 2)); // mouse bit1
+        assert!(!persist_action_allowed(caps, 3)); // X disp bit2
+        assert!(!persist_action_allowed(caps, 5)); // vert roller bit4
+        assert!(persist_action_allowed(caps, 6)); // horiz roller bit5
+        assert!(!persist_action_allowed(caps, 7)); // consumer bit6
+        assert!(!persist_action_allowed(caps, 10));
+    }
+
+    #[test]
+    fn persist_matches_verification() {
+        let def = PersistAction { action: 2, value: 8, modifier: 0, status: 0 };
+        let empty = PersistAction { action: 0, value: 0, modifier: 0, status: 1 };
+        let fwd = PersistAction { action: 2, value: 0x10, modifier: 0, status: 1 };
+        assert!(persist_matches(0, &def));
+        assert!(!persist_matches(0, &fwd));
+        assert!(persist_matches(-1, &empty));
+        assert!(!persist_matches(-1, &fwd));
+        assert!(persist_matches((2 << 16) | 0x10, &fwd));
+        assert!(!persist_matches((2 << 16) | 0x08, &fwd));
+    }
+
+    #[test]
+    fn persist_keyboard_options_unique_and_complete() {
+        let opts = persist_keyboard_options();
+        let mut vals: Vec<i64> = opts.iter().map(|o| o.value).collect();
+        assert!(vals.contains(&((1 << 16) | 0x04))); // A
+        assert!(vals.contains(&((1 << 16) | 0x1D))); // Z
+        assert!(vals.contains(&((1 << 16) | 0x28))); // Enter
+        assert!(vals.contains(&((1 << 16) | 0x3A))); // F1
+        assert!(vals.contains(&((1 << 16) | 0x45))); // F12
+        assert!(vals.contains(&((1 << 16) | 0xE0))); // LCtrl
+        assert!(vals.contains(&((1 << 16) | 0xE7))); // RWin
+        vals.sort_unstable();
+        vals.dedup();
+        assert_eq!(vals.len(), opts.len());
+    }
+
+    #[test]
+    fn persist_options_gates_by_caps_and_surfaces_modifier() {
+        // mouse + horiz only (no keyboard)
+        let opts = persist_options_for(0x0022, None);
+        assert!(opts.iter().any(|o| o.value == 0));
+        assert!(opts.iter().any(|o| o.value == -1));
+        assert!(opts.iter().any(|o| o.value == (2 << 16) | 0x2000));
+        assert!(opts.iter().any(|o| o.value == (6 << 16) | 0x4000));
+        assert!(!opts.iter().any(|o| o.value == (1 << 16) | 0x04));
+
+        // modifier != 0 (Ctrl+C) surfaced with modifier label
+        let ctrl_c = PersistAction { action: 1, value: 0x0006, modifier: 0x01, status: 1 };
+        let opts_mod = persist_options_for(0x0023, Some(&ctrl_c));
+        let found = opts_mod
+            .iter()
+            .find(|o| o.value == (1 << 16) | 0x0006)
+            .unwrap();
+        assert!(found.label.contains("修飾 01"), "{}", found.label);
+
+        // unknown remapped action appended
+        let unknown = PersistAction { action: 7, value: 0x00E9, modifier: 0, status: 1 };
+        let opts_unk = persist_options_for(0x0023, Some(&unknown));
+        let found_unk = opts_unk
+            .iter()
+            .find(|o| o.value == (7 << 16) | 0x00E9)
+            .unwrap();
+        assert!(found_unk.label.contains("action 7 / value 00E9"));
+    }
+
+    #[test]
+    fn persist_session_echo_retry_and_frames() {
+        let (s, ch) = mock_session(4);
+        *s.features.lock().unwrap() = Some(BTreeMap::from([(F_PERSISTENT_REMAPPABLE, 11u8)]));
+        // mismatched CID echo skipped, second reply accepted
+        ch.mock_reply(&frame(4, 11, 0x30 | SW_ID, &[0x00, 0x50, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00]));
+        ch.mock_reply(&frame(4, 11, 0x30 | SW_ID, &[0x00, 0x53, 0x00, 0x02, 0x00, 0x10, 0x00, 0x01]));
+        let a = s.persistent_action(0x0053, 0x00).unwrap();
+        assert_eq!(a, PersistAction { action: 2, value: 0x0010, modifier: 0, status: 1 });
+
+        let base = ch.mock_sent().len();
+        ch.mock_reply(&frame(4, 11, 0x40 | SW_ID, &[]));
+        s.set_persistent_action(0x0053, 1, 2, 0x0010, 0).unwrap();
+        ch.mock_reply(&frame(4, 11, 0x50 | SW_ID, &[]));
+        s.reset_persistent_action(0x0053, 1).unwrap();
+        let sent = ch.mock_sent();
+        assert_eq!(
+            &sent[base][..11],
+            &[0x11, 4, 11, 0x40 | SW_ID, 0x00, 0x53, 1, 2, 0x00, 0x10, 0]
+        );
+        assert_eq!(
+            &sent[base + 1][..7],
+            &[0x11, 4, 11, 0x50 | SW_ID, 0x00, 0x53, 1]
+        );
+    }
+
+    // ---------------------------------------------------------- Feature 2 テスト
+
+    #[test]
+    fn disable_key_bit_helpers_preserve_unknown_bits() {
+        assert_eq!(disable_key_bit("disable_caps"), Some(0x01));
+        assert_eq!(disable_key_bit("disable_num"), Some(0x02));
+        assert_eq!(disable_key_bit("disable_scroll"), Some(0x04));
+        assert_eq!(disable_key_bit("disable_insert"), Some(0x08));
+        assert_eq!(disable_key_bit("disable_win"), Some(0x10));
+        assert_eq!(disable_key_bit("unknown"), None);
+
+        // unknown upper bit 0x80 preserved
+        assert_eq!(apply_disable_bit(0x81, 0x08, true), 0x89);
+        assert_eq!(apply_disable_bit(0x89, 0x08, false), 0x81);
+        assert_eq!(apply_disable_bit(0x80, 0x10, true), 0x90);
+        assert_eq!(apply_disable_bit(0x9F, 0x01, false), 0x9E);
+    }
+
+    #[test]
+    fn disable_keys_session_roundtrip() {
+        let (s, ch) = mock_session(1);
+        *s.features.lock().unwrap() = Some(BTreeMap::from([(F_DISABLE_KEYS, 14u8)]));
+        ch.mock_reply(&frame(1, 14, SW_ID, &[0x1F]));
+        ch.mock_reply(&frame(1, 14, 0x10 | SW_ID, &[0x00]));
+        ch.mock_reply(&frame(1, 14, 0x20 | SW_ID, &[0x08]));
+        assert_eq!(s.disable_keys_supported().unwrap(), 0x1F);
+        assert_eq!(s.disable_keys().unwrap(), 0x00);
+        assert_eq!(s.set_disable_keys(0x08).unwrap(), 0x08);
+    }
+
+    // ---------------------------------------------------------- Feature 3 テスト
+
+    #[test]
+    fn lock_keys_frame_classification() {
+        let idx = Some(13u8);
+        assert_eq!(
+            lock_keys_frame(&frame(1, 13, 0x00, &[0x05]), 1, idx),
+            Some(LockKeys { num: true, caps: false, scroll: true })
+        );
+        // wrong slot
+        assert_eq!(lock_keys_frame(&frame(2, 13, 0x00, &[0x01]), 1, idx), None);
+        // wrong feature index
+        assert_eq!(lock_keys_frame(&frame(1, 14, 0x00, &[0x01]), 1, idx), None);
+        // sw_id != 0
+        assert_eq!(lock_keys_frame(&frame(1, 13, SW_ID, &[0x01]), 1, idx), None);
+        // function != 0
+        assert_eq!(lock_keys_frame(&frame(1, 13, 0x10, &[0x01]), 1, idx), None);
+        // short frame
+        assert_eq!(lock_keys_frame(&[0x11, 1, 13, 0x00], 1, idx), None);
+        // None idx
+        assert_eq!(lock_keys_frame(&frame(1, 13, 0x00, &[0x01]), 1, None), None);
+    }
+
+    #[test]
+    fn lock_keys_session_read() {
+        let (s, ch) = mock_session(1);
+        *s.features.lock().unwrap() = Some(BTreeMap::from([(F_LOCK_KEY_STATE, 13u8)]));
+        ch.mock_reply(&frame(1, 13, SW_ID, &[0x03]));
+        assert_eq!(
+            s.lock_keys().unwrap(),
+            LockKeys { num: true, caps: true, scroll: false }
+        );
+    }
+
+    // ---------------------------------------------------------- Feature 4 テスト
+
+    #[test]
+    fn host_switch_frame_classification() {
+        let idx = Some(21u8);
+        assert_eq!(
+            host_switch_frame(&frame(4, 21, 0x00, &[0, 1]), 4, idx),
+            Some((0, 1))
+        );
+        // from == to ignored
+        assert_eq!(host_switch_frame(&frame(4, 21, 0x00, &[1, 1]), 4, idx), None);
+        // wrong slot
+        assert_eq!(host_switch_frame(&frame(1, 21, 0x00, &[0, 1]), 4, idx), None);
+        // wrong feature idx
+        assert_eq!(host_switch_frame(&frame(4, 22, 0x00, &[0, 1]), 4, idx), None);
+        // sw_id != 0
+        assert_eq!(host_switch_frame(&frame(4, 21, SW_ID, &[0, 1]), 4, idx), None);
+        // short frame
+        assert_eq!(host_switch_frame(&[0x11, 4, 21, 0x00, 0], 4, idx), None);
+        // None idx
+        assert_eq!(host_switch_frame(&frame(4, 21, 0x00, &[0, 1]), 4, None), None);
+        // link loss (0x40) must never trigger host switch
+        assert_eq!(host_switch_frame(&[0x10, 4, 0x40, 0, 1, 2], 4, idx), None);
+    }
+
+    #[test]
+    fn host_slot_paired_and_name_chunks() {
+        let (s, ch) = mock_session(1);
+        *s.features.lock().unwrap() = Some(BTreeMap::from([
+            (F_CHANGE_HOST, 9u8),
+            (F_HOSTS_INFO, 10u8),
+        ]));
+        // status=1 paired
+        ch.mock_reply(&frame(1, 10, 0x10 | SW_ID, &[0, 1, 1, 0, 15, 18]));
+        assert_eq!(s.host_slot_paired(0).unwrap(), true);
+        // status=0 but name_len > 0 treated as paired
+        ch.mock_reply(&frame(1, 10, 0x10 | SW_ID, &[1, 0, 1, 0, 5, 18]));
+        assert_eq!(s.host_slot_paired(1).unwrap(), true);
+        // status=0 and name_len=0 explicitly empty
+        ch.mock_reply(&frame(1, 10, 0x10 | SW_ID, &[2, 0, 0, 0, 0, 18]));
+        assert_eq!(s.host_slot_paired(2).unwrap(), false);
+
+        // host_name multi-chunk (15 bytes = 14 + 1)
+        ch.mock_reply(&frame(1, 10, 0x10 | SW_ID, &[0, 1, 1, 0, 15, 18]));
+        ch.mock_reply(&frame(
+            1,
+            10,
+            0x30 | SW_ID,
+            &[0, 0, b'D', b'E', b'S', b'K', b'T', b'O', b'P', b'-', b'D', b'2', b'R', b'V', b'K', b'H'],
+        ));
+        ch.mock_reply(&frame(1, 10, 0x30 | SW_ID, &[0, 14, b'X']));
+        assert_eq!(s.host_name(0).as_deref(), Some("DESKTOP-D2RVKHX"));
+    }
+
+    #[test]
+    fn switch_host_guarded_blocks_unsafe_targets() {
+        let (s, ch) = mock_session(1);
+        *s.features.lock().unwrap() = Some(BTreeMap::from([
+            (F_CHANGE_HOST, 9u8),
+            (F_HOSTS_INFO, 10u8),
+        ]));
+        let base = ch.mock_sent().len();
+
+        // out of range -> error, no fn1 sent
+        ch.mock_reply(&frame(1, 9, SW_ID, &[2, 0, 0]));
+        assert!(matches!(s.switch_host_guarded(2), Err(HubError::Invalid(_))));
+        assert!(ch.mock_sent()[base..].iter().all(|f| f[3] != (0x10 | SW_ID)));
+
+        // same as current -> no-op, no fn1 sent
+        let b2 = ch.mock_sent().len();
+        ch.mock_reply(&frame(1, 9, SW_ID, &[3, 0, 0]));
+        s.switch_host_guarded(0).unwrap();
+        assert!(ch.mock_sent()[b2..].iter().all(|f| f[3] != (0x10 | SW_ID)));
+
+        // explicitly empty slot -> error, no fn1 sent
+        let b3 = ch.mock_sent().len();
+        ch.mock_reply(&frame(1, 9, SW_ID, &[3, 0, 0]));
+        ch.mock_reply(&frame(1, 10, 0x10 | SW_ID, &[2, 0, 0, 0, 0, 18]));
+        assert!(matches!(s.switch_host_guarded(2), Err(HubError::Invalid(_))));
+        assert!(ch.mock_sent()[b3..].iter().all(|f| !(f[2] == 9 && f[3] == (0x10 | SW_ID))));
+
+        // 0x1815 error -> fail closed, no fn1 sent
+        let b4 = ch.mock_sent().len();
+        ch.mock_reply(&frame(1, 9, SW_ID, &[3, 0, 0]));
+        ch.mock_reply(&[0x11, 1, 0xFF, 10, 0x10 | SW_ID, 2]);
+        assert!(s.switch_host_guarded(1).is_err());
+        assert!(ch.mock_sent()[b4..].iter().all(|f| !(f[2] == 9 && f[3] == (0x10 | SW_ID))));
+
+        // paired slot -> sends fn1 fire-and-forget
+        let b5 = ch.mock_sent().len();
+        ch.mock_reply(&frame(1, 9, SW_ID, &[3, 0, 0]));
+        ch.mock_reply(&frame(1, 10, 0x10 | SW_ID, &[1, 1, 1, 0, 10, 18]));
+        s.switch_host_guarded(1).unwrap();
+        let sent = ch.mock_sent();
+        assert_eq!(&sent[b5 + 2][..5], &[0x11, 1, 9, 0x10 | SW_ID, 1]);
     }
 }

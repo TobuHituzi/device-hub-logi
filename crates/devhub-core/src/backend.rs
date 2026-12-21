@@ -70,6 +70,14 @@ pub enum HubEvent {
     /// UI は `read` し直す。
     StateChanged(DeviceId),
     Battery(DeviceId, Battery),
+    /// ロックキー状態が変化した (HID++ 0x4220 等)。
+    LockKeys(DeviceId, LockKeys),
+    /// デバイス側で Easy-Switch の接続先切替要求が通知された (HID++ 0x1814 等)。
+    HostSwitchRequested {
+        id: DeviceId,
+        from: u8,
+        to: u8,
+    },
     /// ドライバ内部で変わった `DeviceInfo` (休眠状態・裏で取れたバッテリー等)。
     /// UI はセッションとデバイス一覧へ反映する。
     Info(DeviceId, Box<DeviceInfo>),
@@ -138,6 +146,11 @@ pub trait DeviceDriver: Send + Sync {
     /// 最新のバッテリー。
     fn battery(&self) -> HubResult<Battery> {
         Err(HubError::Unsupported("battery"))
+    }
+
+    /// 最新のロックキー状態 (Num / Caps / Scroll)。
+    fn lock_keys(&self) -> HubResult<LockKeys> {
+        Err(HubError::Unsupported("lock_keys"))
     }
 
     /// 押下深さのリアルタイム値 (mm、layout index 順)。`PerfCaps::live_travel` のときだけ

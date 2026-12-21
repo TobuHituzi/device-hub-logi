@@ -1395,6 +1395,7 @@ fn build_caps(info: &DeviceInfo, m: &R8Model) -> Capabilities {
         keyboard: None,
         lighting: vec![],
         battery: true,
+        lock_keys: false,
         peq: None,
         firmware_feed: Some(FirmwareFeed::MouseFit {
             ui_folder: m.ui_folder.into(),

@@ -485,6 +485,7 @@ impl Shell {
         hub.fw_enabled = prefs.fw_check;
         hub.fw_native = prefs.fw_native_notify;
         hub.restore_last = prefs.restore_last_state;
+        hub.host_follow = prefs.host_follow;
         hub.scan();
 
         // ワーカーからの結果を受け取る (来たときだけ起きる)。
@@ -968,6 +969,7 @@ impl Shell {
                     show_icon: self.prefs.battery_icons
                         && !self.prefs.battery_icon_hidden.contains(&d.id.0),
                     asleep: d.asleep,
+                    locks: self.hub.lock_keys(&d.id),
                 });
             }
             for x in &self.xbox {
@@ -981,6 +983,7 @@ impl Shell {
                     charging: x.charging,
                     kind: crate::tray::IconKind::Controller,
                     asleep: false,
+                    locks: None,
                 });
             }
         }

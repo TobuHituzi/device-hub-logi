@@ -401,6 +401,7 @@ impl DeviceDriver for WalkplayDriver {
                     PeqFilter::HighPass,
                 ],
             }),
+            lock_keys: false,
             firmware_feed: None,
         };
         *self.caps.lock().unwrap_or_else(|p| p.into_inner()) = Some(c.clone());

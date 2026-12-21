@@ -498,6 +498,18 @@ impl DeviceDriver for DemoDriver {
         self.info.battery.ok_or(HubError::Unsupported("battery"))
     }
 
+    fn lock_keys(&self) -> HubResult<LockKeys> {
+        if self.caps.lock_keys {
+            Ok(LockKeys {
+                num: true,
+                caps: false,
+                scroll: false,
+            })
+        } else {
+            Err(HubError::Unsupported("lock_keys"))
+        }
+    }
+
     /// DirectDrive 対応アリの caps を出すので no-op で成功を返す (送信先が無いだけ)。
     fn direct_drive(&self, _area: u8, _cells: &BTreeMap<usize, Rgb>) -> HubResult<()> {
         Ok(())
@@ -836,6 +848,7 @@ pub fn mouse_caps(wireless: bool, magnetic: bool) -> Capabilities {
         keyboard: None,
         lighting: vec![],
         battery: wireless,
+        lock_keys: false,
         peq: None,
         firmware_feed: None,
     }
@@ -1107,6 +1120,24 @@ pub fn keyboard_caps() -> Capabilities {
             ),
             SettingSpec::toggle("light_link", LIGHTING, "ライティング連動")
                 .help("本体とデコレーションライトを同じエフェクトにします"),
+            SettingSpec::toggle("disable_caps", KEYBOARD, "Caps Lock を無効化")
+                .help("デバイス側で Caps Lock キーを無効にします"),
+            SettingSpec::toggle("disable_num", KEYBOARD, "Num Lock を無効化")
+                .help("デバイス側で Num Lock キーを無効にします"),
+            SettingSpec::toggle("disable_scroll", KEYBOARD, "Scroll Lock を無効化")
+                .help("デバイス側で Scroll Lock キーを無効にします"),
+            SettingSpec::toggle("disable_insert", KEYBOARD, "Insert を無効化")
+                .help("デバイス側で Insert キーを無効にします"),
+            SettingSpec::toggle("disable_win", KEYBOARD, "Win キーを無効化")
+                .help("デバイス側で Win キーを無効にします"),
+            SettingSpec::choice(
+                "host_switch",
+                CONNECTION,
+                "接続先 (Easy-Switch)",
+                opts(&[(0, "接続先1"), (1, "接続先2"), (2, "接続先3")]),
+            )
+            .help("ペアリング済みの別の PC へ切り替えます")
+            .confirm("切り替えると、このデバイスはこの PC から切断されます。戻るには本体側の Easy-Switch キーで操作してください。"),
         ],
         actions: vec![
             ActionSpec::new("calibrate", section::KEYBOARD, "磁軸キャリブレーション")
@@ -1209,6 +1240,7 @@ pub fn keyboard_caps() -> Capabilities {
             },
         ],
         battery: false,
+        lock_keys: true,
         peq: None,
         firmware_feed: None,
     }
@@ -1480,6 +1512,7 @@ fn dac_caps() -> Capabilities {
                 PeqFilter::HighPass,
             ],
         }),
+        lock_keys: false,
         firmware_feed: None,
     }
 }

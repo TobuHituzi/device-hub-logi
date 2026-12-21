@@ -74,6 +74,11 @@ pub enum Msg {
         id: DeviceId,
         battery: Battery,
     },
+    /// ワーカーがポーリングで読んだロックキー状態 (通知を取りこぼした場合の保険)。
+    LockKeys {
+        id: DeviceId,
+        locks: LockKeys,
+    },
     /// ワーカーが検知した info の変化 (スリープ入り/復帰など)。
     /// バックエンド発の `HubEvent::Info` と同じ処理をする。
     Info {
@@ -242,6 +247,10 @@ pub struct Hub {
     pub fw_native: bool,
     /// 起動時に前回の状態を復元するか (prefs)。
     pub restore_last: bool,
+    /// マウスの接続先切替にキーボードを連動させるか (prefs)。
+    pub host_follow: bool,
+    /// ロックキー状態の最新値 (DeviceId ごと)。
+    pub lock_keys: HashMap<DeviceId, LockKeys>,
     /// 「今すぐ確認」で飛ばしたチェック — 結果を必ずトーストで報告する。
     fw_pending: HashSet<DeviceId>,
     out: UnboundedSender<Msg>,
@@ -279,6 +288,8 @@ impl Hub {
             fw_enabled: true,
             fw_native: false,
             restore_last: false,
+            host_follow: false,
+            lock_keys: HashMap::new(),
             fw_pending: HashSet::new(),
             out,
             scanning: Arc::new(AtomicBool::new(false)),
@@ -289,6 +300,7 @@ impl Hub {
     pub fn switch_backend(&mut self, backend: Arc<dyn HubBackend>) {
         self.sessions.clear();
         self.devices.clear();
+        self.lock_keys.clear();
         self.demo = backend.is_demo();
         self.backend = backend;
         self.scanned = false;
@@ -432,6 +444,11 @@ impl Hub {
     /// ユーザーが「再読み込み」を押した — 完了トーストを出す。
     pub fn reload(&mut self, id: &DeviceId) {
         self.reload_inner(id, true);
+    }
+
+    /// デバイスの最新ロックキー状態を返す。
+    pub fn lock_keys(&self, id: &DeviceId) -> Option<LockKeys> {
+        self.lock_keys.get(id).copied()
     }
 
     /// 全セッションへ DirectDrive 停止を送る (アプリ終了時 — 実機が
@@ -1008,6 +1025,10 @@ impl Hub {
                 }
                 None
             }
+            Msg::LockKeys { id, locks } => {
+                self.lock_keys.insert(id, locks);
+                None
+            }
             Msg::Travel { id, depths, axis } => {
                 if let Some(s) = self.sessions.get_mut(&id) {
                     if s.travel_on {
@@ -1077,6 +1098,31 @@ impl Hub {
                             d.battery = Some(b);
                         }
                     }
+                    HubEvent::LockKeys(id, locks) => {
+                        self.lock_keys.insert(id, locks);
+                    }
+                    HubEvent::HostSwitchRequested { id, from: _, to } => {
+                        let targets = host_follow_targets(self.host_follow, &id, &self.devices);
+                        for target in targets {
+                            // host_switch を持たないキーボード (他社製品等) や未オープンの
+                            // セッションはスキップし、不要なエラー通知を出さない。
+                            let has_host_switch = self
+                                .sessions
+                                .get(&target)
+                                .and_then(|s| s.caps.as_ref())
+                                .is_some_and(|c| c.setting("host_switch").is_some());
+                            if !has_host_switch {
+                                continue;
+                            }
+                            self.apply(
+                                &target,
+                                Change::Setting {
+                                    id: "host_switch".into(),
+                                    value: SettingValue::Choice(to as i64),
+                                },
+                            );
+                        }
+                    }
                     HubEvent::Info(id, info) => self.on_info(&id, &info),
                     HubEvent::Woke(id) => self.on_woke(&id),
                     HubEvent::Progress {
@@ -1097,6 +1143,29 @@ impl Hub {
 }
 
 // ------------------------------------------------------------------ ワーカー
+
+/// Easy-Switch 連動で追従させるキーボード一覧を返す純粋関数。
+/// 連動 ON かつ切替元が Mouse のときだけ、他デバイスの Keyboard を対象にする。
+fn host_follow_targets(
+    host_follow: bool,
+    source_id: &DeviceId,
+    devices: &[DeviceInfo],
+) -> Vec<DeviceId> {
+    if !host_follow {
+        return Vec::new();
+    }
+    let Some(src) = devices.iter().find(|d| d.id == *source_id) else {
+        return Vec::new();
+    };
+    if src.kind != DeviceKind::Mouse {
+        return Vec::new();
+    }
+    devices
+        .iter()
+        .filter(|d| d.id != *source_id && d.kind == DeviceKind::Keyboard)
+        .map(|d| d.id.clone())
+        .collect()
+}
 
 /// 読み込み/再オープンを要求する — 世代を記録するので、それ以降に投入した
 /// 未確定の変更は `Msg::State` 着信時に確定状態へ重ねる (巻き戻さない)。
@@ -1176,6 +1245,8 @@ fn worker(
     // 応答なしが何回続いたか。1 回の取りこぼしでは寝入りと断定しない
     // (誤った復帰扱いで開き直し＋復元が回り続けるのを防ぐ)。
     let mut fail_streak: u32 = 0;
+    // ロックキー状態の前回通知値 (変化時だけ送る)。
+    let mut last_locks: Option<LockKeys> = None;
     let send = |m: Msg| out.unbounded_send(m).is_ok();
     loop {
         let first = if travel || live_lit {
@@ -1233,12 +1304,26 @@ fn worker(
                         let caps = d.caps();
                         vidpid = Some((info.vid, info.pid));
                         driver = Some(d);
-                        send(Msg::Opened {
+                        let mut sent = send(Msg::Opened {
                             id: id.clone(),
                             info,
                             caps: Box::new(caps),
                             woke: false,
-                        })
+                        });
+                        if sent {
+                            if let Some(d) = &driver {
+                                if let Ok(lk) = d.lock_keys() {
+                                    if last_locks != Some(lk) {
+                                        last_locks = Some(lk);
+                                        sent = send(Msg::LockKeys {
+                                            id: id.clone(),
+                                            locks: lk,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        sent
                     }
                     Err(e) => send(Msg::OpenFailed {
                         id: id.clone(),
@@ -1248,11 +1333,25 @@ fn worker(
                 Job::Read { gen } => match driver.as_ref().map(|d| d.read()) {
                     Some(Ok(st)) => {
                         divert_map = crate::divert::map_from_state(&st);
-                        send(Msg::State {
+                        let mut sent = send(Msg::State {
                             id: id.clone(),
                             gen,
                             state: Box::new(st),
-                        })
+                        });
+                        if sent {
+                            if let Some(d) = &driver {
+                                if let Ok(lk) = d.lock_keys() {
+                                    if last_locks != Some(lk) {
+                                        last_locks = Some(lk);
+                                        sent = send(Msg::LockKeys {
+                                            id: id.clone(),
+                                            locks: lk,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        sent
                     }
                     Some(Err(e)) => {
                         if matches!(e, devhub_core::backend::HubError::Disconnected) {
@@ -1418,16 +1517,45 @@ fn worker(
                                         });
                                     }
                                 }
+                                if ok {
+                                    if let Some(d) = &driver {
+                                        if let Ok(lk) = d.lock_keys() {
+                                            if last_locks != Some(lk) {
+                                                last_locks = Some(lk);
+                                                ok = send(Msg::LockKeys {
+                                                    id: id.clone(),
+                                                    locks: lk,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
                                 ok
                             }
                         }
-                        _ => match driver.as_ref().map(|d| d.battery()) {
-                            Some(Ok(b)) => send(Msg::Battery {
-                                id: id.clone(),
-                                battery: b,
-                            }),
-                            _ => true,
-                        },
+                        _ => {
+                            let mut ok = match driver.as_ref().map(|d| d.battery()) {
+                                Some(Ok(b)) => send(Msg::Battery {
+                                    id: id.clone(),
+                                    battery: b,
+                                }),
+                                _ => true,
+                            };
+                            if ok {
+                                if let Some(d) = &driver {
+                                    if let Ok(lk) = d.lock_keys() {
+                                        if last_locks != Some(lk) {
+                                            last_locks = Some(lk);
+                                            ok = send(Msg::LockKeys {
+                                                id: id.clone(),
+                                                locks: lk,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            ok
+                        }
                     }
                 }
                 Job::PollRate => {
@@ -1653,6 +1781,11 @@ pub fn apply_local(s: &mut DeviceState, change: &Change) {
 pub fn diff_changes(caps: &Capabilities, cur: &DeviceState, target: &DeviceState) -> Vec<Change> {
     let mut out: Vec<Change> = vec![];
     for (id, v) in &target.settings {
+        // host_switch は起動時の前回状態復元やプリセット・自動化で適用すると
+        // 意図せず別 PC へ切り替わってしまうため、差分適用では絶対に扱わない。
+        if id == "host_switch" {
+            continue;
+        }
         let Some(spec) = caps.setting(id) else { continue };
         // 選択式の設定は、選択肢に無い値を書き戻さない。保存済み状態に
         // 混入した壊れた値 (読み違いの化石など) が復元で実機へ戻るのを防ぐ。
@@ -1963,6 +2096,7 @@ mod worker_queue_tests {
             keyboard: None,
             lighting: vec![],
             battery: false,
+            lock_keys: false,
             peq: None,
             firmware_feed: None,
         };
@@ -2372,5 +2506,76 @@ mod worker_queue_tests {
             filter: PeqFilter::Peak,
         }]);
         assert!(state_compatible(&caps, &peq).is_err());
+    }
+
+    #[test]
+    fn host_follow_targets_selects_keyboards_from_mouse_only() {
+        let mk = |id: &str, kind: DeviceKind| DeviceInfo {
+            id: DeviceId(id.into()),
+            kind,
+            name: id.into(),
+            vendor: "Logitech".into(),
+            model: id.into(),
+            vid: 0x046d,
+            pid: 0xc52b,
+            transport: Transport::Wireless24G,
+            firmware: None,
+            dongle_firmware: None,
+            serial: None,
+            driver: DriverKind::Hidpp,
+            battery: None,
+            supported: true,
+            asleep: false,
+            board_id: None,
+        };
+        let devs = vec![
+            mk("mouse", DeviceKind::Mouse),
+            mk("kb1", DeviceKind::Keyboard),
+            mk("kb2", DeviceKind::Keyboard),
+            mk("other", DeviceKind::Other),
+        ];
+        // OFF なら空。
+        assert!(host_follow_targets(false, &DeviceId("mouse".into()), &devs).is_empty());
+        // ON でマウス発ならキーボードだけ。
+        assert_eq!(
+            host_follow_targets(true, &DeviceId("mouse".into()), &devs),
+            vec![DeviceId("kb1".into()), DeviceId("kb2".into())]
+        );
+        // キーボード発ではマウス等を動かさない。
+        assert!(host_follow_targets(true, &DeviceId("kb1".into()), &devs).is_empty());
+        // 未知のソース ID も空。
+        assert!(host_follow_targets(true, &DeviceId("missing".into()), &devs).is_empty());
+    }
+
+    #[test]
+    fn diff_changes_never_emits_host_switch() {
+        let (_, caps, st) = demo_kb();
+        assert!(caps.setting("host_switch").is_some());
+        let mut target = st.clone();
+        target
+            .settings
+            .insert("host_switch".into(), SettingValue::Choice(1));
+
+        // 現在値が 0 でも host_switch の変更は出さない。
+        let mut cur_zero = st.clone();
+        cur_zero
+            .settings
+            .insert("host_switch".into(), SettingValue::Choice(0));
+        let changes_zero = diff_changes(&caps, &cur_zero, &target);
+        assert!(
+            !changes_zero
+                .iter()
+                .any(|c| matches!(c, Change::Setting { id, .. } if id == "host_switch"))
+        );
+
+        // 現在値が未設定 (absent) でも host_switch の変更は出さない。
+        let mut cur_absent = st;
+        cur_absent.settings.remove("host_switch");
+        let changes_absent = diff_changes(&caps, &cur_absent, &target);
+        assert!(
+            !changes_absent
+                .iter()
+                .any(|c| matches!(c, Change::Setting { id, .. } if id == "host_switch"))
+        );
     }
 }

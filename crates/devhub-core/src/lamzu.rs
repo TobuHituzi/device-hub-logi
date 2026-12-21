@@ -297,6 +297,7 @@ pub fn caps(model: &LamzuModel, transport: Transport, sensor: u8) -> Capabilitie
         keyboard: None,
         lighting: vec![],
         battery: true,
+        lock_keys: false,
         peq: None,
         firmware_feed: None,
     }

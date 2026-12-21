@@ -41,6 +41,9 @@ pub struct Prefs {
     /// 起動時にデバイスの前回の状態を復元する (既定は ON)。
     #[serde(default = "default_true")]
     pub restore_last_state: bool,
+    /// マウスの Easy-Switch 切替にキーボードを連動させる (既定は OFF)。
+    #[serde(default)]
+    pub host_follow: bool,
     /// タスクトレイに電池残量を表示する (既定は ON)。
     #[serde(default = "default_true")]
     pub battery_tray: bool,
@@ -226,6 +229,7 @@ impl Default for Prefs {
             minimize_to_tray: false,
             close_to_tray: false,
             restore_last_state: true,
+            host_follow: false,
             battery_tray: true,
             battery_icons: true,
             battery_icon_hidden: vec![],
