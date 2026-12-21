@@ -1,9 +1,9 @@
-//! 自動化 — 設定プロファイルの録画/適用と、プロセス連動ルール。
+//! 自動化 — 設定プロファイルの録画/適用と、アプリ連動ルール。
 //!
 //! - プロファイル: デバイス画面での変更を `Change` 列として録画し、ワンクリック or
-//!   プロセス監視で順に再生する。
-//! - プロセス監視: exe 名がフォアグラウンドの間 `on_fg` プロファイルを適用し、
-//!   外れたら `on_leave` を適用する (procmon.rs が ~1 秒おきに評価)。
+//!   アプリ連動で順に再生する。
+//! - アプリ連動: 登録したアプリがフォアグラウンドの間そのプロファイルを適用し、
+//!   それ以外はデフォルトプロファイルに戻す (procmon.rs が ~1 秒おきに評価)。
 
 use crate::app::Shell;
 use crate::prefs::SavedProfile;
@@ -18,12 +18,8 @@ use std::rc::Rc;
 pub struct AutoForm {
     /// 新規プロファイルの対象デバイス (対応デバイス一覧の index、複数選択)。
     pub new_devs: std::collections::BTreeSet<usize>,
-    /// ルールの対象デバイス。
-    pub rule_dev: usize,
-    /// ルールの on_fg プロファイル (usize::MAX = 未選択)。
-    pub rule_fg: usize,
-    /// ルールの on_leave プロファイル (usize::MAX = なし)。
-    pub rule_leave: usize,
+    /// ルールのプロファイル (profiles の index、usize::MAX = 未選択)。
+    pub rule_profile: usize,
     /// 編集中のルール (Some ならフォームは更新モード)。
     pub edit_rule: Option<usize>,
     /// 「選んで適用」を開いているプロファイル。
@@ -36,9 +32,7 @@ impl Default for AutoForm {
     fn default() -> Self {
         Self {
             new_devs: std::collections::BTreeSet::new(),
-            rule_dev: 0,
-            rule_fg: usize::MAX,
-            rule_leave: usize::MAX,
+            rule_profile: usize::MAX,
             edit_rule: None,
             apply_pick: None,
             apply_sel: std::collections::BTreeSet::new(),
@@ -234,27 +228,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// ルールフォーム用: 指定デバイスのプロファイル名一覧 (先頭に「なし」)。
-    fn profile_names(
-        &self,
-        dev_idx: usize,
-        devs: &[(DeviceId, String)],
-        allow_none: bool,
-    ) -> Vec<String> {
-        let Some((id, _)) = devs.get(dev_idx) else {
-            return vec![];
-        };
-        let mut v: Vec<String> = self
-            .prefs
-            .profiles
-            .iter()
-            .filter(|p| p.devices.iter().any(|t| t.device == id.0))
-            .map(|p| p.name.clone())
-            .collect();
-        if allow_none {
-            v.insert(0, "なし".into());
-        }
-        v
+    /// 全プロファイル名の一覧 (ルール/デフォルト選択用)。
+    fn profile_names(&self) -> Vec<String> {
+        self.prefs.profiles.iter().map(|p| p.name.clone()).collect()
     }
 
     pub fn page_auto(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -368,19 +344,19 @@ impl Shell {
                                     this.toast("同名のプロファイルがあります", true, cx);
                                     return;
                                 }
-                                // ルールの参照も追従する (プロファイル名は一意)。
-                                for r in this.prefs.proc_rules.iter_mut() {
-                                    if r.on_fg == old {
-                                        r.on_fg = v.clone();
-                                    }
-                                    if r.on_leave == old {
-                                        r.on_leave = v.clone();
+                                // ルールとデフォルトの参照も追従する (プロファイル名は一意)。
+                                for r in this.prefs.app_rules.iter_mut() {
+                                    if r.profile == old {
+                                        r.profile = v.clone();
                                     }
                                 }
-                                // 適用中のルールが記録した復帰先も追従する。
-                                for a in this.proc_states.values_mut() {
-                                    if a.on_leave == old {
-                                        a.on_leave = v.clone();
+                                if this.prefs.default_profile == old {
+                                    this.prefs.default_profile = v.clone();
+                                }
+                                // 適用中の列も追従する (再適用を誘発しない)。
+                                for a in this.proc_applied.iter_mut() {
+                                    if *a == old {
+                                        *a = v.clone();
                                     }
                                 }
                                 if let Some(p) = this.prefs.profiles.get_mut(i) {
@@ -498,11 +474,7 @@ impl Shell {
                             move |this, _, cx| {
                                 let sel = this.auto_form.apply_sel.clone();
                                 if sel.is_empty() {
-                                    this.toast(
-                                        "適用するデバイスが選択されていません",
-                                        true,
-                                        cx,
-                                    );
+                                    this.toast("適用するデバイスが選択されていません", true, cx);
                                     return;
                                 }
                                 this.apply_profile_sel(i, Some(&sel), cx);
@@ -598,54 +570,73 @@ impl Shell {
         ));
         page = page.child(ui::card_titled("設定プロファイル", "layers", None).child(prof_body));
 
-        // ================= プロセス監視 =================
+        // ================= アプリ連動 =================
         let mut rule_body = ui::body().child(ui::row(
             "現在の前面アプリ",
-            Some("exe 名の部分一致 · 複数一致は下のルールが優先 · 前面が安定してから切替 (~2 秒)"),
+            Some("登録したアプリが前面の間そのプロファイルを適用し、それ以外はデフォルトに戻します · exe 名の部分一致 · 複数一致は上から順に適用 (下が優先) · 前面が安定してから切替 (~2 秒)"),
             div().child(ui::chip(fg_now.clone(), p.accent)),
         ));
-        if self.prefs.proc_rules.is_empty() {
+        // デフォルトプロファイル選択 (なし + 全プロファイル)。
+        let prof_names = self.profile_names();
+        let mut default_items = vec!["なし".to_string()];
+        default_items.extend(prof_names.iter().cloned());
+        let default_sel = if self.prefs.default_profile.is_empty() {
+            0
+        } else {
+            // 削除済みプロファイルを指していたら未選択表示 (MAX) + 未検出の注記。
+            prof_names
+                .iter()
+                .position(|n| *n == self.prefs.default_profile)
+                .map(|i| i + 1)
+                .unwrap_or(usize::MAX)
+        };
+        let default_help = if default_sel == usize::MAX {
+            format!(
+                "「{}」は未検出です (削除されたプロファイル) — 選び直してください",
+                self.prefs.default_profile
+            )
+        } else if self.prefs.app_rules.is_empty() {
+            "ルールが 1 件も無い間は適用されません".to_string()
+        } else {
+            "どのアプリにも一致しないときに適用します".to_string()
+        };
+        rule_body = rule_body.child(ui::row(
+            "デフォルトプロファイル",
+            Some(default_help.as_str()),
+            div().child(chips_row(
+                "default-profile",
+                &default_items,
+                default_sel,
+                cx,
+                Rc::new(|this, i, cx| {
+                    this.prefs.default_profile = if i == 0 {
+                        String::new()
+                    } else {
+                        this.profile_names().get(i - 1).cloned().unwrap_or_default()
+                    };
+                    this.prefs.save();
+                    cx.notify();
+                }),
+            )),
+        ));
+        if self.prefs.app_rules.is_empty() {
             rule_body = rule_body.child(ui::faint(
-                "ルールはまだありません。ゲーム等の exe 名を登録すると、そのアプリが前面の間だけプロファイルを自動適用します。",
+                "ルールはまだありません。ゲーム等の exe 名とプロファイルを登録すると、そのアプリが前面の間だけ自動適用し、離れるとデフォルトに戻ります。",
             ));
         }
-        for (i, rule) in self.prefs.proc_rules.clone().iter().enumerate() {
-            let active = self.proc_rule_active(i);
-            let is_running = running_set.contains(&rule.process)
-                || running_set
-                    .iter()
-                    .any(|e| e.contains(rule.process.as_str()) && !rule.process.is_empty());
+        for (i, rule) in self.prefs.app_rules.clone().iter().enumerate() {
+            let active = self.app_rule_active(i, &fg_now);
+            let pat = rule.process.trim().to_lowercase();
+            let is_running = !pat.is_empty() && running_set.iter().any(|e| e.contains(&pat));
             let editing = self.auto_form.edit_rule == Some(i);
-            let dev_name = devs
-                .iter()
-                .find(|(id, _)| id.0 == rule.device)
-                .map(|(_, n)| n.clone())
-                .unwrap_or_else(|| rule.device.clone());
-            let fg_name = self
-                .prefs
-                .profiles
-                .iter()
-                .find(|p| {
-                    p.name == rule.on_fg && p.devices.iter().any(|t| t.device == rule.device)
-                })
-                .map(|_| rule.on_fg.clone())
-                .unwrap_or_else(|| format!("{} (未検出)", rule.on_fg));
-            let leave_name = if rule.on_leave.is_empty() {
-                "なし".to_string()
+            let prof_name = if prof_names.contains(&rule.profile) {
+                rule.profile.clone()
             } else {
-                self.prefs
-                    .profiles
-                    .iter()
-                    .find(|p| {
-                        p.name == rule.on_leave
-                            && p.devices.iter().any(|t| t.device == rule.device)
-                    })
-                    .map(|_| rule.on_leave.clone())
-                    .unwrap_or_else(|| format!("{} (未検出)", rule.on_leave))
+                format!("{} (未検出)", rule.profile)
             };
             rule_body = rule_body.child(ui::row_first(
-                format!("{} → {}", rule.process, dev_name).as_str(),
-                Some(format!("前面: {fg_name} / 離脱: {leave_name}").as_str()),
+                format!("{} → {}", rule.process, prof_name).as_str(),
+                Some("このアプリが前面の間適用します"),
                 div()
                     .flex()
                     .items_center()
@@ -664,7 +655,7 @@ impl Shell {
                         rule.enabled,
                         cx,
                         move |this, v, cx| {
-                            if let Some(r) = this.prefs.proc_rules.get_mut(i) {
+                            if let Some(r) = this.prefs.app_rules.get_mut(i) {
                                 r.enabled = v;
                             }
                             this.prefs.save();
@@ -684,25 +675,14 @@ impl Shell {
                                 cx.notify();
                                 return;
                             }
-                            let Some(rule) = this.prefs.proc_rules.get(i).cloned() else {
+                            let Some(rule) = this.prefs.app_rules.get(i).cloned() else {
                                 return;
                             };
-                            let devs = dev_list(this);
-                            if let Some(di) = devs.iter().position(|(id, _)| id.0 == rule.device) {
-                                this.auto_form.rule_dev = di;
-                            }
-                            this.auto_form.rule_fg = usize::MAX;
-                            this.auto_form.rule_leave = usize::MAX;
-                            // プロファイル選択を名前から解決 (form の index に合わせる)。
-                            let dev_idx = this.auto_form.rule_dev.min(devs.len().saturating_sub(1));
-                            let fg_items = this.profile_names(dev_idx, &devs, false);
-                            if let Some(fi) = fg_items.iter().position(|n| *n == rule.on_fg) {
-                                this.auto_form.rule_fg = fi;
-                            }
-                            let leave_items = this.profile_names(dev_idx, &devs, true);
-                            if let Some(li) = leave_items.iter().position(|n| *n == rule.on_leave) {
-                                this.auto_form.rule_leave = li;
-                            }
+                            this.auto_form.rule_profile = this
+                                .profile_names()
+                                .iter()
+                                .position(|n| *n == rule.profile)
+                                .unwrap_or(usize::MAX);
                             this.input("auto-proc-name", &rule.process, "", w, cx);
                             this.set_input("auto-proc-name", &rule.process, w, cx);
                             this.auto_form.edit_rule = Some(i);
@@ -716,7 +696,7 @@ impl Shell {
                         Btn::Ghost,
                         cx,
                         move |this, _, cx| {
-                            this.prefs.proc_rules.remove(i);
+                            this.prefs.app_rules.remove(i);
                             if this.auto_form.edit_rule == Some(i) {
                                 this.auto_form.edit_rule = None;
                             } else if let Some(e) = this.auto_form.edit_rule {
@@ -731,24 +711,13 @@ impl Shell {
             ));
         }
         // ルール追加フォーム。
-        let rule_dev_sel = self
-            .auto_form
-            .rule_dev
-            .min(dev_names.len().saturating_sub(1));
-        let fg_items = self.profile_names(rule_dev_sel, &devs, false);
-        let leave_items = self.profile_names(rule_dev_sel, &devs, true);
-        // 未選択 (usize::MAX) の既定: on_fg = 先頭のプロファイル、on_leave = なし(0)。
-        let fg_sel = if fg_items.is_empty() {
+        // 未選択 (usize::MAX) の既定は先頭のプロファイル。
+        let prof_sel = if prof_names.is_empty() {
             usize::MAX
-        } else if self.auto_form.rule_fg == usize::MAX {
+        } else if self.auto_form.rule_profile == usize::MAX {
             0
         } else {
-            self.auto_form.rule_fg.min(fg_items.len() - 1)
-        };
-        let leave_sel = if leave_items.is_empty() || self.auto_form.rule_leave == usize::MAX {
-            0
-        } else {
-            self.auto_form.rule_leave.min(leave_items.len() - 1)
+            self.auto_form.rule_profile.min(prof_names.len() - 1)
         };
         let proc_in = self.input(
             "auto-proc-name",
@@ -773,7 +742,7 @@ impl Shell {
         let exe_list: Vec<String> = running.iter().map(|(e, _)| e.clone()).collect();
         rule_body = rule_body
             .child(ui::row(
-                "監視するプロセス",
+                "アプリ",
                 Some("実行中のアプリから選ぶか、exe 名を直接入力 (部分一致)"),
                 div()
                     .flex()
@@ -812,46 +781,15 @@ impl Shell {
                     )),
             ))
             .child(ui::row(
-                "対象デバイス",
-                None,
+                "前面の間に適用するプロファイル",
+                Some("対象デバイスはプロファイル側の設定どおり全部に適用します"),
                 div().child(chips_row(
-                    "rule-dev",
-                    &dev_names,
-                    rule_dev_sel,
+                    "rule-profile",
+                    &prof_names,
+                    prof_sel,
                     cx,
                     Rc::new(|this, i, cx| {
-                        this.auto_form.rule_dev = i;
-                        // デバイスが変わったらプロファイル選択をリセット。
-                        this.auto_form.rule_fg = usize::MAX;
-                        this.auto_form.rule_leave = usize::MAX;
-                        cx.notify();
-                    }),
-                )),
-            ))
-            .child(ui::row(
-                "前面になったら適用",
-                None,
-                div().child(chips_row(
-                    "rule-fg",
-                    &fg_items,
-                    fg_sel,
-                    cx,
-                    Rc::new(|this, i, cx| {
-                        this.auto_form.rule_fg = i;
-                        cx.notify();
-                    }),
-                )),
-            ))
-            .child(ui::row(
-                "前面を外れたら適用",
-                Some("「なし」なら何もしない (手動で戻す)"),
-                div().child(chips_row(
-                    "rule-leave",
-                    &leave_items,
-                    leave_sel,
-                    cx,
-                    Rc::new(|this, i, cx| {
-                        this.auto_form.rule_leave = i;
+                        this.auto_form.rule_profile = i;
                         cx.notify();
                     }),
                 )),
@@ -873,52 +811,30 @@ impl Shell {
                             let proc = this.input_value("auto-proc-name", cx).unwrap_or_default();
                             let proc = proc.trim().to_lowercase();
                             if proc.is_empty() {
-                                this.toast("プロセス名を入力してください", true, cx);
+                                this.toast("アプリ名を入力してください", true, cx);
                                 return;
                             }
-                            let devs = dev_list(this);
-                            let dev_idx = this.auto_form.rule_dev.min(devs.len().saturating_sub(1));
-                            let Some((id, _)) = devs.get(dev_idx) else {
-                                return;
-                            };
-                            let fg_items = this.profile_names(dev_idx, &devs, false);
-                            if fg_items.is_empty() {
+                            let names = this.profile_names();
+                            if names.is_empty() {
                                 this.toast("先にプロファイルを作成してください", true, cx);
                                 return;
                             }
-                            let fg_sel = if this.auto_form.rule_fg == usize::MAX {
+                            let sel = if this.auto_form.rule_profile == usize::MAX {
                                 0
                             } else {
-                                this.auto_form.rule_fg.min(fg_items.len() - 1)
+                                this.auto_form.rule_profile.min(names.len() - 1)
                             };
-                            let leave_items = this.profile_names(dev_idx, &devs, true);
-                            let leave_sel = if this.auto_form.rule_leave == usize::MAX {
-                                0
-                            } else {
-                                this.auto_form
-                                    .rule_leave
-                                    .min(leave_items.len().saturating_sub(1))
-                            };
-                            let on_fg = fg_items[fg_sel].clone();
-                            let on_leave = if leave_items.is_empty() || leave_sel == 0 {
-                                String::new()
-                            } else {
-                                leave_items[leave_sel].clone()
-                            };
+                            let profile = names[sel].clone();
                             if let Some(ei) = this.auto_form.edit_rule {
-                                if let Some(r) = this.prefs.proc_rules.get_mut(ei) {
+                                if let Some(r) = this.prefs.app_rules.get_mut(ei) {
                                     r.process = proc;
-                                    r.device = id.0.clone();
-                                    r.on_fg = on_fg;
-                                    r.on_leave = on_leave;
+                                    r.profile = profile;
                                 }
                                 this.auto_form.edit_rule = None;
                             } else {
-                                this.prefs.proc_rules.push(crate::prefs::ProcRule {
+                                this.prefs.app_rules.push(crate::prefs::AppRule {
                                     process: proc,
-                                    device: id.0.clone(),
-                                    on_fg,
-                                    on_leave,
+                                    profile,
                                     enabled: true,
                                 });
                             }
@@ -963,9 +879,7 @@ impl Shell {
         let pending_n: usize = self.proc_pending.iter().map(|(_, q)| q.len()).sum();
         let proc_trailing = (pending_n > 0)
             .then(|| ui::chip(format!("保留 {pending_n} 件"), p.warn).into_any_element());
-        page = page.child(
-            ui::card_titled("プロセス連動", "monitor", proc_trailing).child(rule_body),
-        );
+        page = page.child(ui::card_titled("アプリ連動", "monitor", proc_trailing).child(rule_body));
 
         div()
             .id("auto-scroll")
@@ -986,7 +900,7 @@ impl Shell {
                             .gap(px(6.))
                             .child(ui::title("自動化"))
                             .child(ui::sub(
-                                "プロファイルはデバイスへ保存される設定のまとまりです。プロセス連動は「アプリが前面にある間だけ」適用し、離れると復帰プロファイルを適用します。",
+                                "プロファイルはデバイスへ保存される設定のまとまりです。アプリ連動は、登録したアプリが前面にある間そのプロファイルを適用し、それ以外はデフォルトプロファイルに戻します。",
                             )),
                     )
                     .child(page),

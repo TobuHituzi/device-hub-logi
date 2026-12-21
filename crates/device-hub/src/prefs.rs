@@ -69,8 +69,16 @@ pub struct Prefs {
     /// 保存した設定プロファイル (デバイスごとの Change 列)。
     #[serde(default)]
     pub profiles: Vec<SavedProfile>,
-    /// プロセス監視ルール (フォアグラウンド連動でプロファイルを適用)。
+    /// アプリ連動ルール (そのアプリが前面の間プロファイルを適用)。
     #[serde(default)]
+    pub app_rules: Vec<AppRule>,
+    /// どのアプリにも一致しないときに適用するデフォルトプロファイル名 (空 = なし)。
+    /// app_rules が空のときは適用しない (自動化そのものが無効)。
+    #[serde(default)]
+    pub default_profile: String,
+    /// 旧形式のプロセス監視ルール。読み込み時に app_rules へ移行して消す
+    /// (移行用に残してあるだけ — 新規に書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proc_rules: Vec<ProcRule>,
     /// USB 実測 (USBPcap) の手入力対象: ハブ番号・IN EP 番号・Report ID (-1=全件)。
     /// USB アドレスは接続ごとに変わるので保存しない。
@@ -155,7 +163,21 @@ impl<'de> Deserialize<'de> for SavedProfile {
     }
 }
 
-/// プロセス監視ルール: exe 名がフォアグラウンドの間プロファイルを適用する。
+/// アプリ連動ルール: exe 名がフォアグラウンドの間プロファイルを適用する。
+/// 同じアプリに複数ルールがあれば並び順に全部適用する (下が優先)。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppRule {
+    /// 監視する exe 名 (小文字・部分一致。例: "valorant" / ".exe" なしでも可)。
+    pub process: String,
+    /// 前面の間に適用するプロファイル名 (バンドル全体)。
+    pub profile: String,
+    /// 無効にすると評価しない (適用中に OFF ならデフォルトへ戻る)。
+    #[serde(default = "proc_rule_enabled")]
+    pub enabled: bool,
+}
+
+/// 旧形式のプロセス監視ルール (デバイス + on_fg/on_leave)。移行専用。
+/// 新形式への変換は `Prefs::migrate` 参照。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProcRule {
     /// 監視する exe 名 (小文字・部分一致。例: "valorant" / ".exe" なしでも可)。
@@ -214,6 +236,8 @@ impl Default for Prefs {
             eq_presets: vec![],
             livefx: Default::default(),
             profiles: vec![],
+            app_rules: vec![],
+            default_profile: String::new(),
             proc_rules: vec![],
             usb_hub: default_usb_hub(),
             usb_ep: default_usb_ep(),
@@ -232,10 +256,72 @@ fn path() -> Option<PathBuf> {
 
 impl Prefs {
     pub fn load() -> Self {
-        path()
+        let mut prefs: Self = path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        prefs.migrate();
+        prefs
+    }
+
+    /// 旧形式 (proc_rules: デバイス + on_fg/on_leave) を新形式
+    /// (app_rules + default_profile) へ移行する (純粋関数 — テスト可能)。
+    ///
+    /// - 各旧ルール → AppRule { process, profile: on_fg, enabled }。
+    ///   (process, profile) で重複排除し、enabled はどれか有効なら有効。
+    ///   同じアプリでデバイス/プロファイルが違う旧ルールは複数ルールとして残る
+    ///   (並び順に全部適用される)。
+    /// - default_profile が空なら、旧ルールの on_leave で最も多いものを採用
+    ///   (同数なら最初に出たもの)。
+    /// - 移行後は proc_rules を消す (次回保存でファイルからも消える)。
+    ///   app_rules が既にある場合は新形式が正なので変換せず旧形式だけ捨てる。
+    pub fn migrate(&mut self) {
+        if self.proc_rules.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.proc_rules);
+        if !self.app_rules.is_empty() {
+            return;
+        }
+        for r in &old {
+            let process = r.process.trim().to_string();
+            if process.is_empty() || r.on_fg.is_empty() {
+                continue;
+            }
+            if let Some(a) = self
+                .app_rules
+                .iter_mut()
+                .find(|a| a.process == process && a.profile == r.on_fg)
+            {
+                a.enabled = a.enabled || r.enabled;
+            } else {
+                self.app_rules.push(AppRule {
+                    process,
+                    profile: r.on_fg.clone(),
+                    enabled: r.enabled,
+                });
+            }
+        }
+        if self.default_profile.is_empty() {
+            // 最頻の on_leave (同数なら最初に出たもの)。
+            let mut counts: Vec<(&str, usize)> = vec![];
+            for r in &old {
+                if r.on_leave.is_empty() {
+                    continue;
+                }
+                if let Some(c) = counts.iter_mut().find(|(n, _)| *n == r.on_leave) {
+                    c.1 += 1;
+                } else {
+                    counts.push((&r.on_leave, 1));
+                }
+            }
+            // 同数なら最初に出たものを選ぶ (counts は出現順)。
+            if let Some(best) = counts.iter().map(|(_, c)| *c).max() {
+                if let Some((name, _)) = counts.iter().find(|(_, c)| *c == best) {
+                    self.default_profile = (*name).to_string();
+                }
+            }
+        }
     }
 
     pub fn save(&self) {
@@ -250,5 +336,101 @@ impl Prefs {
 
     pub fn light(&self) -> bool {
         self.theme == "light"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn old(process: &str, device: &str, on_fg: &str, on_leave: &str, enabled: bool) -> ProcRule {
+        ProcRule {
+            process: process.into(),
+            device: device.into(),
+            on_fg: on_fg.into(),
+            on_leave: on_leave.into(),
+            enabled,
+        }
+    }
+
+    #[test]
+    fn migrate_old_rules_to_app_rules() {
+        let mut p = Prefs::default();
+        p.proc_rules = vec![
+            old("valorant", "mouse", "fps", "desk", true),
+            // 同じアプリ・別デバイス・別プロファイル → 別ルールとして残る。
+            old("valorant", "kbd", "fps-kbd", "desk", true),
+            // (process, profile) 重複 → 1 件に集約、enabled は OR。
+            old("valorant", "mouse2", "fps", "other", false),
+            old("chrome", "mouse", "browse", "desk", false),
+        ];
+        p.migrate();
+        assert!(p.proc_rules.is_empty());
+        assert_eq!(p.app_rules.len(), 3);
+        assert_eq!(p.app_rules[0].process, "valorant");
+        assert_eq!(p.app_rules[0].profile, "fps");
+        assert!(p.app_rules[0].enabled);
+        assert_eq!(p.app_rules[1].profile, "fps-kbd");
+        assert_eq!(p.app_rules[2].process, "chrome");
+        assert!(!p.app_rules[2].enabled);
+        // on_leave 最頻は desk (3 回)。
+        assert_eq!(p.default_profile, "desk");
+    }
+
+    #[test]
+    fn migrate_default_tie_picks_first() {
+        let mut p = Prefs::default();
+        p.proc_rules = vec![
+            old("a", "m", "pa", "first", true),
+            old("b", "m", "pb", "second", true),
+            old("c", "m", "pc", "second", true),
+            old("d", "m", "pd", "first", true),
+        ];
+        p.migrate();
+        assert_eq!(p.default_profile, "first");
+    }
+
+    #[test]
+    fn migrate_keeps_existing_default_and_app_rules() {
+        // 新形式が既にあれば変換しない (旧形式は捨てるだけ)。
+        let mut p = Prefs::default();
+        p.app_rules.push(AppRule {
+            process: "game".into(),
+            profile: "fps".into(),
+            enabled: true,
+        });
+        p.default_profile = "desk".into();
+        p.proc_rules = vec![old("valorant", "mouse", "fps", "other", true)];
+        p.migrate();
+        assert_eq!(p.app_rules.len(), 1);
+        assert_eq!(p.default_profile, "desk");
+        assert!(p.proc_rules.is_empty());
+    }
+
+    #[test]
+    fn migrate_empty_on_leave_no_default() {
+        let mut p = Prefs::default();
+        p.proc_rules = vec![old("valorant", "mouse", "fps", "", true)];
+        p.migrate();
+        assert_eq!(p.app_rules.len(), 1);
+        assert_eq!(p.default_profile, "");
+    }
+
+    #[test]
+    fn old_prefs_json_migrates_on_parse() {
+        // 旧 prefs.json の形 (proc_rules のみ) を読んで移行できること。
+        let mut q: Prefs = serde_json::from_str(
+            r#"{"proc_rules":[{"process":"valorant","device":"mouse","on_fg":"fps","on_leave":"desk"}]}"#,
+        )
+        .unwrap();
+        q.migrate();
+        assert_eq!(q.app_rules.len(), 1);
+        assert_eq!(q.app_rules[0].profile, "fps");
+        assert!(q.app_rules[0].enabled);
+        assert_eq!(q.default_profile, "desk");
+        // 保存し直すと旧フィールドは出ない。
+        let s = serde_json::to_string(&q).unwrap();
+        assert!(!s.contains("proc_rules"), "{s}");
+        assert!(s.contains("app_rules"), "{s}");
     }
 }

@@ -35,7 +35,7 @@ pub enum Route {
     Settings,
     /// OBS オーバーレイの見た目・表示キーの編集。
     Obs,
-    /// プロファイル + プロセス連動の自動化。
+    /// プロファイル + アプリ連動の自動化。
     Auto,
 }
 
@@ -380,8 +380,8 @@ pub struct Shell {
     pub test: crate::pages::test::TestState,
     /// 録画中のプロファイル (prefs.profiles の index)。`apply` で Change を追記する。
     pub rec_profile: Option<usize>,
-    /// アクティブ中のプロセスルール (rule_key → 離脱時の復帰に使う記録)。
-    pub proc_states: std::collections::HashMap<String, crate::procmon::ProcApplied>,
+    /// アプリ連動で現在適用中のプロファイル列 (desired と比較して遷移判定)。
+    pub proc_applied: Vec<String>,
     /// 直前 tick の前面 exe (Some = 解決成功)。遷移は 2 tick 連続で同じときだけ評価。
     pub proc_fg: Option<String>,
     /// セッションが書き込み可能になるまで保留した変更列 (デバイス id → 残りの Change)。
@@ -759,7 +759,7 @@ impl Shell {
             pending_restore: None,
             test: Default::default(),
             rec_profile: None,
-            proc_states: Default::default(),
+            proc_applied: vec![],
             proc_fg: None,
             proc_pending: vec![],
             proc_retry: Default::default(),
