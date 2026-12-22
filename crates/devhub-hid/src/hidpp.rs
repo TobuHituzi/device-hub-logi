@@ -2761,6 +2761,28 @@ mod tests {
         assert!(!is_divert_frame(&frame(4, 4, 0x00, &[1]), 4, Some(5)));
     }
 
+
+    fn test_device_info(kind: DeviceKind) -> DeviceInfo {
+        DeviceInfo {
+            id: DeviceId("test".into()),
+            kind,
+            name: "MX Ergo".into(),
+            vendor: "Logitech".into(),
+            model: "mx-ergo".into(),
+            vid: 0x046d,
+            pid: 0xc52b,
+            transport: Transport::Wireless24G,
+            firmware: None,
+            dongle_firmware: None,
+            serial: None,
+            driver: DriverKind::Hidpp,
+            battery: None,
+            supported: true,
+            asleep: false,
+            board_id: None,
+        }
+    }
+
     #[test]
     fn wake_writes_saved_pointer_speed_and_fn_pin_directly() {
         let (s, ch) = mock_session(4);
@@ -2771,18 +2793,7 @@ mod tests {
         ]));
         let woke_count = Arc::new(Mutex::new(0usize));
         let counter = woke_count.clone();
-        let test_info = DeviceInfo {
-            id: DeviceId("test".into()),
-            name: "MX Ergo".into(),
-            vendor: "Logitech".into(),
-            model: "mx-ergo".into(),
-            kind: DeviceKind::Mouse,
-            transport: Transport::Wireless,
-            battery: None,
-            firmware: None,
-            asleep: false,
-            supported: true,
-        };
+        let test_info = test_device_info(DeviceKind::Mouse);
         let wake = WakeShared {
             session: Arc::new(s),
             info: Arc::new(Mutex::new(test_info)),
@@ -2827,18 +2838,7 @@ mod tests {
         let (s, ch) = mock_session(4);
         let woke_count = Arc::new(Mutex::new(0usize));
         let counter = woke_count.clone();
-        let test_info = DeviceInfo {
-            id: DeviceId("test".into()),
-            name: "MX Ergo".into(),
-            vendor: "Logitech".into(),
-            model: "mx-ergo".into(),
-            kind: DeviceKind::Mouse,
-            transport: Transport::Wireless,
-            battery: None,
-            firmware: None,
-            asleep: false,
-            supported: true,
-        };
+        let test_info = test_device_info(DeviceKind::Mouse);
         let wake = WakeShared {
             session: Arc::new(s),
             info: Arc::new(Mutex::new(test_info)),
@@ -2864,18 +2864,7 @@ mod tests {
     #[test]
     fn wake_normalizes_mouse_controls_and_skips_key_assigned() {
         let (s, ch) = mock_session_reprog(4);
-        let test_info = DeviceInfo {
-            id: DeviceId("test".into()),
-            name: "MX Ergo".into(),
-            vendor: "Logitech".into(),
-            model: "mx-ergo".into(),
-            kind: DeviceKind::Mouse,
-            transport: Transport::Wireless,
-            battery: None,
-            firmware: None,
-            asleep: false,
-            supported: true,
-        };
+        let test_info = test_device_info(DeviceKind::Mouse);
         let controls = vec![
             // 0x0052: キー割り当て中 → スキップ。
             ReprogControl { cid: 0x0052, tid: 0x003A, raw: vec![0x71] },
@@ -2940,18 +2929,7 @@ mod tests {
     #[test]
     fn wake_refetches_empty_controls_before_normalizing() {
         let (s, ch) = mock_session_reprog(4);
-        let test_info = DeviceInfo {
-            id: DeviceId("test".into()),
-            name: "Trackball".into(),
-            vendor: "Logitech".into(),
-            model: "trackball".into(),
-            kind: DeviceKind::Other, // mouse flag で判定されること
-            transport: Transport::Wireless,
-            battery: None,
-            firmware: None,
-            asleep: false,
-            supported: true,
-        };
+        let test_info = test_device_info(DeviceKind::Other);
         let controls_cache = Arc::new(Mutex::new(Vec::new()));
         let wake = WakeShared {
             session: Arc::new(s),
