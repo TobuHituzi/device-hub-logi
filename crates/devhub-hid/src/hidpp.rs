@@ -1235,10 +1235,14 @@ impl WakeShared {
                 .session
                 .set_fn_swap(self.fn_pin.target.load(Ordering::Relaxed));
         }
-        let controls = refetch_controls_if_empty(&self.session, &self.controls);
         let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
-        if is_mouse_device(kind, &controls) {
-            normalize_mouse_controls(&self.session, &controls, &self.key_assign);
+        // キーボードは正規化対象外なので、controls の再取得もしない。
+        // 種別不明 (Other) のときは mouse フラグで判定するため再取得する。
+        if kind != DeviceKind::Keyboard {
+            let controls = refetch_controls_if_empty(&self.session, &self.controls);
+            if is_mouse_device(kind, &controls) {
+                normalize_mouse_controls(&self.session, &controls, &self.key_assign);
+            }
         }
         if let Some(cb) = &self.on_woke {
             cb();
@@ -2838,7 +2842,8 @@ mod tests {
         let (s, ch) = mock_session(4);
         let woke_count = Arc::new(Mutex::new(0usize));
         let counter = woke_count.clone();
-        let test_info = test_device_info(DeviceKind::Mouse);
+        // キーボードは正規化対象外。保存値も無ければ通知だけになる。
+        let test_info = test_device_info(DeviceKind::Keyboard);
         let wake = WakeShared {
             session: Arc::new(s),
             info: Arc::new(Mutex::new(test_info)),
