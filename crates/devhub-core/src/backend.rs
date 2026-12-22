@@ -133,6 +133,16 @@ pub trait DeviceDriver: Send + Sync {
     /// 全設定を読む。読めなかった汎用設定は map に入れなければ UI がその行を無効表示する。
     fn read(&self) -> HubResult<DeviceState>;
 
+    /// 指定した汎用設定だけを読む (揮発性設定の定期修復用)。
+    /// 既定は全読みして絞る。対象を絞って読めるドライバは上書きする
+    /// (HID++ はポインタ速度 1 件だけなら往復 1 回で済む)。
+    /// 読めなかった項目は map に入れない (呼び出し側は「不明」として扱う)。
+    fn read_settings(&self, ids: &[String]) -> HubResult<DeviceState> {
+        let mut st = self.read()?;
+        st.settings.retain(|id, _| ids.iter().any(|x| x == id));
+        Ok(st)
+    }
+
     /// 変更 1 件を即時適用する。成功 = デバイスが受理した (ACK が無いなら送信成功)。
     /// 失敗時 UI はトーストを出し、`read` で読み直して表示を実機に合わせる。
     fn apply(&self, change: &Change) -> HubResult<()>;

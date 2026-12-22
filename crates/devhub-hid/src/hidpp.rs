@@ -2277,6 +2277,74 @@ impl DeviceDriver for HidppDriver {
         })
     }
 
+    fn read_settings(&self, ids: &[String]) -> HubResult<DeviceState> {
+        // 揮発性設定の定期修復用に、指定項目だけを往復最小で読む。
+        // 読めなかった項目は入れない (スリープ中は空になり、呼び出し側が
+        // 「不明」として書き込みを保留する)。
+        let mut settings = BTreeMap::new();
+        let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+        let controls = refetch_controls_if_empty(&self.session, &self.controls);
+        let is_mouse = self.is_mouse(&controls);
+        for id in ids {
+            match id.as_str() {
+                "pointer_speed" => {
+                    if let Ok(v) = self.session.pointer_speed() {
+                        settings.insert(id.clone(), SettingValue::Num(v));
+                    }
+                }
+                "fn_swap" => {
+                    if let Ok(v) = self.session.fn_swap() {
+                        settings.insert(id.clone(), SettingValue::Bool(v));
+                    }
+                }
+                _ => {
+                    let Some(cid) = id
+                        .strip_prefix("reprog_")
+                        .and_then(|h| u16::from_str_radix(h, 16).ok())
+                    else {
+                        continue;
+                    };
+                    if let Ok((flags, tid)) = self.session.control_reporting(cid) {
+                        let can_disable = kind == DeviceKind::Keyboard
+                            && controls
+                                .iter()
+                                .find(|c| c.cid == cid)
+                                .is_some_and(|c| c.divertable());
+                        let mut choice = choice_for_reporting(cid, flags, tid, can_disable);
+                        if is_mouse {
+                            // キー割り当ては divert が立っている間だけ記憶を返す
+                            // (read() と同じ判定。divert が落ちていれば既定に見え、
+                            // 修復側がキー割り当てを書き戻す)。
+                            let diverted = flags & 0x01 != 0;
+                            if diverted && tid == cid {
+                                if let Some(&kc) = self
+                                    .key_assign
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&cid)
+                                {
+                                    choice = kc;
+                                }
+                            }
+                        }
+                        settings.insert(id.clone(), SettingValue::Choice(choice));
+                    }
+                }
+            }
+        }
+        Ok(DeviceState {
+            profile: ProfileState {
+                active: 0,
+                names: vec![],
+            },
+            settings,
+            mouse: None,
+            keyboard: None,
+            lighting: BTreeMap::new(),
+            peq: None,
+        })
+    }
+
     fn apply(&self, change: &Change) -> HubResult<()> {
         match change {
             Change::Setting { id, value } => match id.as_str() {

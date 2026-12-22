@@ -128,6 +128,11 @@ pub enum Msg {
         colors: std::collections::BTreeMap<usize, devhub_core::Rgb>,
     },
     Event(HubEvent),
+    /// 揮発性設定だけの定期読み取り結果 (定期修復用)。
+    VolatileState {
+        id: DeviceId,
+        state: Box<DeviceState>,
+    },
 }
 
 enum Job {
@@ -158,6 +163,8 @@ enum Job {
     /// 起床通知で起きたことをワーカーへ伝える (asleep 遷移状態の同期。
     /// 次回ポーリングで二重に「復帰」扱いしないため)。
     MarkAwake,
+    /// 揮発性設定 (ポインタ速度・非既定の割り当て) だけを読む定期修復。
+    VolatileRead { ids: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,6 +226,8 @@ pub struct Session {
     /// 実測の input report レート。Raw Input で計測、UI が定期的に取得。
     /// 平均 Hz・区間レート・ピーク・間隔統計・移動量上限を含む (docs/POLLING_RATE.md)。
     pub poll: Option<rawinput::PollStats>,
+    /// 直近の定期修復の試行 (時刻, 変更列)。同じ修復の連打を防ぐ。
+    repair_last: Option<(std::time::Instant, Vec<Change>)>,
     tx: Sender<Job>,
 }
 
@@ -255,6 +264,8 @@ pub struct Hub {
     fw_pending: HashSet<DeviceId>,
     out: UnboundedSender<Msg>,
     scanning: Arc<AtomicBool>,
+    /// poll_wake の呼び出し回数 (定期修復の間引き用)。
+    poll_ticks: u32,
 }
 
 /// 実機バックエンドを開く。`DEVHUB_DEMO=1` か、実機が開けなければデモ。
@@ -293,6 +304,7 @@ impl Hub {
             fw_pending: HashSet::new(),
             out,
             scanning: Arc::new(AtomicBool::new(false)),
+            poll_ticks: 0,
         }
     }
 
@@ -391,6 +403,7 @@ impl Hub {
                 read_seq: 0,
                 pending_changes: VecDeque::new(),
                 poll: None,
+                repair_last: None,
                 tx,
             },
         );
@@ -502,11 +515,54 @@ impl Hub {
     /// HID++ 専用の起床検知ポーリング (電池ポーリングより高頻度)。
     /// HID++ は info() の応答可否で asleep が分かり、復帰を検知したら
     /// ワーカーが開き直し＋前回状態の復元を行う。電池残量の更新も兼ねる。
-    pub fn poll_wake(&self) {
+    ///
+    /// あわせて検知に依存しない定期修復を行う: 3 回に 1 回 (約 6 秒ごと)
+    /// 揮発性設定 (ポインタ速度・非既定のボタン割り当て) だけを読み、
+    /// 前回状態と違えば書き戻す。起床通知・asleep 遷移・PC 復帰イベントの
+    /// どれを取りこぼしても (短時間の接続先切替、復帰時点で既に起きて
+    /// いる、書き込み失敗でドライバを失った等)、数秒で全体が戻る。
+    pub fn poll_wake(&mut self) {
+        self.poll_ticks = self.poll_ticks.wrapping_add(1);
+        let repair_tick = self.poll_ticks.is_multiple_of(3);
         for s in self.sessions.values() {
             if s.ready() && s.info.driver == DriverKind::Hidpp {
                 let _ = s.tx.send(Job::Battery);
+                if repair_tick && self.restore_last && !s.info.asleep {
+                    if let Some(saved) = crate::laststate::load(&s.info.model) {
+                        let ids = volatile_check_ids(&saved);
+                        if !ids.is_empty() {
+                            let _ = s.tx.send(Job::VolatileRead { ids });
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    /// PC スリープ復帰時の強制復元。復帰時点でデバイスが既に起きていると
+    /// asleep 遷移が起きず、起床通知も来ないことがあるため、遷移検知に
+    /// 頼らず全 HID++ セッションで揮発性設定の復元をやり直す。
+    pub fn resume_repair(&mut self) {
+        let ids: Vec<DeviceId> = self
+            .sessions
+            .values()
+            .filter(|s| s.ready() && s.info.driver == DriverKind::Hidpp)
+            .map(|s| s.id.clone())
+            .collect();
+        if !ids.is_empty() {
+            diag_log(&format!("resume_repair: {} device(s)", ids.len()));
+        }
+        for id in ids {
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.info.asleep = false;
+                s.restored = false;
+                s.wake_restore = true;
+                let _ = s.tx.send(Job::MarkAwake);
+            }
+            if let Some(d) = self.devices.iter_mut().find(|d| d.id == id) {
+                d.asleep = false;
+            }
+            self.reload_inner(&id, false);
         }
     }
 
@@ -688,6 +744,7 @@ impl Hub {
     /// 済んでいる。ここでは asleep を解除し、全設定の読み直しと差分復元
     /// (冪等な後段保険) を非同期に行う。開き直しはしない。
     fn on_woke(&mut self, id: &DeviceId) {
+        diag_log(&format!("woke notification: {id}"));
         {
             let Some(s) = self.sessions.get_mut(id) else {
                 return;
@@ -857,20 +914,83 @@ impl Hub {
                     s.status = Status::Ready;
                     if self.restore_last {
                         // 前回の状態として保存する (読みが欠けても項目を落とさ
-                        // ないマージ保存)。復元は起きている読み込みで、初回と
-                        // スリープ復帰ごと (Opened の woke で restored が戻る)
-                        // に保存済みとの差分を適用する
-                        // (寝ている間の部分的な読みでは書き込みが失敗するだけ
-                        // なので、復帰後の読み込みまで持ち越す)。
-                        // 復元の判定は保存より先に、保存済みの値で行う。復帰
-                        // 直後の読みは揮発性設定が既定に戻っており、先に保存
-                        // すると保存側まで既定値で上書きされて復元できない。
+                        // ないマージ保存)。復元の判定は保存より先に、保存済み
+                        // の値で行う。復帰直後の読みは揮発性設定が既定に戻って
+                        // おり、先に保存すると保存側まで既定値で上書きされて
+                        // 復元できない。
+                        //
+                        // 復元の範囲:
+                        // - 起床・再接続直後 (wake_restore): 揮発性設定全体
+                        //   (ポインタ速度・Fn 切替・ボタン割り当て)。以前は
+                        //   ポインタ速度だけに絞っていたため、接続先切替や
+                        //   スリープ復帰で割り当てが戻らなかった。
+                        // - 起動直後 (!restored): 全項目。
+                        // - それ以外の読み (手動再読み込み等): ポインタ速度と
+                        //   割り当てだけの修復 (定期修復の後段保険)。
+                        // caps が揮発性項目を欠く読み (睡眠中に開いた等) では
+                        // 復元を消費せず、次回の読みまで保留する。
                         let saved = crate::laststate::load(&s.info.model);
-                        if !s.restored && !s.info.asleep {
-                            s.restored = true;
+                        if !s.info.asleep {
                             if let (Some(caps), Some(saved)) = (&s.caps, &saved) {
                                 if state_compatible(caps, saved).is_ok() {
-                                    restore = diff_changes(caps, &st, saved);
+                                    let all = repair_diff(caps, &st, saved);
+                                    let incomplete =
+                                        volatile_restore_incomplete(caps, saved);
+                                    if s.wake_restore {
+                                        let (pending, filtered) =
+                                            wake_restore_filter(true, false, all);
+                                        restore = filtered;
+                                        if incomplete {
+                                            diag_log(&format!(
+                                                "wake restore incomplete (caps missing volatile): {}",
+                                                s.info.model
+                                            ));
+                                        } else {
+                                            s.wake_restore = pending;
+                                            s.restored = true;
+                                        }
+                                    } else if !s.restored {
+                                        restore = all;
+                                        if !incomplete {
+                                            s.restored = true;
+                                        }
+                                    } else {
+                                        restore = all
+                                            .into_iter()
+                                            .filter(|c| {
+                                                matches!(c, Change::Setting { id, .. }
+                                                    if is_periodic_repair_setting(id))
+                                            })
+                                            .collect();
+                                        if !restore.is_empty()
+                                            && !should_attempt_repair(
+                                                s.repair_last.as_ref(),
+                                                std::time::Instant::now(),
+                                                &restore,
+                                            )
+                                        {
+                                            restore.clear();
+                                        }
+                                    }
+                                    if !restore.is_empty() {
+                                        diag_log(&format!(
+                                            "restore {} change(s) for {}: {:?}",
+                                            restore.len(),
+                                            s.info.model,
+                                            restore
+                                                .iter()
+                                                .filter_map(|c| match c {
+                                                    Change::Setting { id, .. } =>
+                                                        Some(id.as_str()),
+                                                    _ => None,
+                                                })
+                                                .collect::<Vec<_>>()
+                                        ));
+                                        s.repair_last = Some((
+                                            std::time::Instant::now(),
+                                            restore.clone(),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -879,10 +999,6 @@ impl Hub {
                             &preserve_volatile_desired(saved.as_ref(), &st),
                         );
                     }
-                    let (pending, filtered) =
-                        wake_restore_filter(s.wake_restore, s.info.asleep, restore);
-                    s.wake_restore = pending;
-                    restore = filtered;
                     if s.read_notify {
                         s.read_notify = false;
                         toast = Some((format!("{} の設定を読み込みました", s.info.name), false));
@@ -892,6 +1008,66 @@ impl Hub {
                     self.apply(&id, c);
                 }
                 toast
+            }
+            Msg::VolatileState { id, state } => {
+                // 定期修復: 読めた揮発性設定が前回状態と違えば書き戻す。
+                // 読めなかった項目 (空) はスリープ中とみなし何もしない。
+                let mut restore: Vec<Change> = Vec::new();
+                if self.restore_last && !state.settings.is_empty() {
+                    if let Some(s) = self.sessions.get_mut(&id) {
+                        if !s.info.asleep {
+                            // 表示側の状態も実機の読みに合わせる。
+                            if let Some(cur) = s.state.as_mut() {
+                                for (k, v) in &state.settings {
+                                    cur.settings.insert(k.clone(), v.clone());
+                                }
+                            }
+                            if let (Some(caps), Some(saved), Some(cur)) = (
+                                &s.caps,
+                                &crate::laststate::load(&s.info.model),
+                                &s.state,
+                            ) {
+                                restore = repair_diff(caps, cur, saved)
+                                    .into_iter()
+                                    .filter(|c| {
+                                        matches!(c, Change::Setting { id, .. }
+                                            if is_periodic_repair_setting(id)
+                                                && state.settings.contains_key(id))
+                                    })
+                                    .collect();
+                            }
+                            if !restore.is_empty()
+                                && !should_attempt_repair(
+                                    s.repair_last.as_ref(),
+                                    std::time::Instant::now(),
+                                    &restore,
+                                )
+                            {
+                                restore.clear();
+                            }
+                            if !restore.is_empty() {
+                                diag_log(&format!(
+                                    "periodic repair {} change(s) for {}: {:?}",
+                                    restore.len(),
+                                    s.info.model,
+                                    restore
+                                        .iter()
+                                        .filter_map(|c| match c {
+                                            Change::Setting { id, .. } => Some(id.as_str()),
+                                            _ => None,
+                                        })
+                                        .collect::<Vec<_>>()
+                                ));
+                                s.repair_last =
+                                    Some((std::time::Instant::now(), restore.clone()));
+                            }
+                        }
+                    }
+                }
+                for c in restore {
+                    self.apply(&id, c);
+                }
+                None
             }
             Msg::ReadFailed { id, err } => {
                 if let Some(s) = self.sessions.get_mut(&id) {
@@ -945,9 +1121,20 @@ impl Hub {
                     return Some((format!("書き込みに失敗: {e}"), true));
                 }
                 // 成功した状態は前回の状態として保存しておく (起動時復元の元)。
+                // ただし揮発性設定の希望値は、今回適用した項目以外は保存済み
+                // の値を守る。再接続直後の既定値が表示状態に残ったまま別項目
+                // を適用すると、希望値まで既定値で上書きされてしまうため。
                 if self.restore_last {
                     if let Some(st) = &s.state {
-                        crate::laststate::save(&s.info.model, st);
+                        let saved = crate::laststate::load(&s.info.model);
+                        let except = match &done {
+                            Some((_, Change::Setting { id, .. })) => Some(id.as_str()),
+                            _ => None,
+                        };
+                        crate::laststate::save(
+                            &s.info.model,
+                            &preserve_volatile_desired_except(saved.as_ref(), st, except),
+                        );
                     }
                 }
                 // 割り当て (reprog_*) の成功もトーストで知らせる (失敗時は上の
@@ -1368,7 +1555,17 @@ fn worker(
                         err: e.to_string(),
                     }),
                 },
-                Job::Read { gen } => match driver.as_ref().map(|d| d.read()) {
+                Job::Read { gen } => {
+                    // ドライバを失っていたら開き直してから読む (書き込み失敗で
+                    // 捨てた後に読み・検知が止まり続けるのを防ぐ)。
+                    if driver.is_none() {
+                        if let Ok(d) = backend.driver(&id) {
+                            vidpid = Some((d.info().vid, d.info().pid));
+                            driver = Some(d);
+                            diag_log(&format!("driver reopened on read: {id}"));
+                        }
+                    }
+                    match driver.as_ref().map(|d| d.read()) {
                     Some(Ok(st)) => {
                         divert_map = crate::divert::map_from_state(&st);
                         let mut sent = send(Msg::State {
@@ -1402,7 +1599,52 @@ fn worker(
                         })
                     }
                     None => true,
-                },
+                    }
+                }
+                Job::VolatileRead { ids } => {
+                    if driver.is_none() {
+                        // 失ったドライバは定期修復のたびに開き直しを試みる。
+                        // 開けたら起床扱いで全読み直し＋復元へ回す。
+                        match backend.driver(&id) {
+                            Ok(d) => {
+                                let info = d.info();
+                                let caps = d.caps();
+                                vidpid = Some((info.vid, info.pid));
+                                asleep = Some(info.asleep);
+                                driver = Some(d);
+                                diag_log(&format!("driver reopened on repair tick: {id}"));
+                                send(Msg::Opened {
+                                    id: id.clone(),
+                                    info,
+                                    caps: Box::new(caps),
+                                    woke: true,
+                                })
+                            }
+                            Err(_) => true,
+                        }
+                    } else {
+                        match driver.as_ref().map(|d| d.read_settings(&ids)) {
+                            Some(Ok(st)) => send(Msg::VolatileState {
+                                id: id.clone(),
+                                state: Box::new(st),
+                            }),
+                            Some(Err(e)) => {
+                                if matches!(
+                                    e,
+                                    devhub_core::backend::HubError::Disconnected
+                                ) {
+                                    backend.invalidate(&id);
+                                    driver = None;
+                                    diag_log(&format!(
+                                        "driver lost on repair read: {id}"
+                                    ));
+                                }
+                                true
+                            }
+                            None => true,
+                        }
+                    }
+                }
                 Job::Apply(c) => {
                     let (err, dead) = match &driver {
                         Some(d) => match d.apply(&c) {
@@ -1503,6 +1745,30 @@ fn worker(
                     })
                 }
                 Job::Battery => {
+                    if driver.is_none() {
+                        // 書き込み失敗等でドライバを失った後も起床検知を止めない。
+                        // 開き直せたら起床扱いで caps 取り直し＋復元へ回す。
+                        if let Ok(d) = backend.driver(&id) {
+                            let info = d.info();
+                            if info.driver == DriverKind::Hidpp {
+                                let caps = d.caps();
+                                vidpid = Some((info.vid, info.pid));
+                                asleep = Some(info.asleep);
+                                driver = Some(d);
+                                diag_log(&format!("driver reopened on wake poll: {id}"));
+                                if !send(Msg::Opened {
+                                    id: id.clone(),
+                                    info,
+                                    caps: Box::new(caps),
+                                    woke: true,
+                                }) {
+                                    return;
+                                }
+                            } else {
+                                driver = Some(d);
+                            }
+                        }
+                    }
                     // HID++ (無線) は info() がバッテリー読みを兼ね、応答可否で
                     // asleep が分かる。寝入りはストアへ知らせ、復帰したら caps
                     // を取り直すために開き直す (寝ている間に開いたセッションは
@@ -1829,25 +2095,140 @@ pub fn is_manual_only_setting(id: &str) -> bool {
         || id.starts_with("disable_")
 }
 
-/// 前回状態の保存用に、揮発性設定 (ポインタ速度) の希望値を守る。
+/// スリープ・接続先切替でデバイス側が既定に戻りうる揮発性設定か。
+/// 起床・再接続時の復元範囲はこれ全体 (ポインタ速度・Fn 切替・
+/// ボタン/キー割り当て)。手動専用設定 (永続割り当て等) は含まない。
+pub fn is_volatile_setting(id: &str) -> bool {
+    id == "pointer_speed" || id == "fn_swap" || id.starts_with("reprog_")
+}
+
+/// 検知に依存しない定期修復の対象か。Fn 切替は本体の Fロックキーでも
+/// 変わるため定期修復では触らない (固定が有効ならドライバの監視が戻す)。
+/// ポインタ速度と割り当ては本体操作では変わらない。
+pub fn is_periodic_repair_setting(id: &str) -> bool {
+    id == "pointer_speed" || id.starts_with("reprog_")
+}
+
+/// 定期修復で読みに行く項目。ポインタ速度は常に、割り当ては非既定の
+/// ものだけ (既定の割り当てはリセット後も既定のままで、読む必要がない)。
+pub fn volatile_check_ids(saved: &DeviceState) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (id, v) in &saved.settings {
+        if id == "pointer_speed" {
+            ids.push(id.clone());
+        } else if id.starts_with("reprog_") && v.as_choice() != 0 {
+            ids.push(id.clone());
+        }
+    }
+    ids
+}
+
+/// 復元・修復用の差分。ポインタ速度はデバイス側の量子化 (1/256) で
+/// 保存値と僅かにずれることがあるため、僅差では書き直さない
+/// (定期修復が同じ値を書き続けるのを防ぐ)。
+fn repair_diff(caps: &Capabilities, cur: &DeviceState, saved: &DeviceState) -> Vec<Change> {
+    diff_changes(caps, cur, saved)
+        .into_iter()
+        .filter(|c| match c {
+            Change::Setting { id, value } if id == "pointer_speed" => cur
+                .settings
+                .get(id)
+                .is_none_or(|cur_v| (cur_v.as_num() - value.as_num()).abs() > 0.01),
+            _ => true,
+        })
+        .collect()
+}
+
+/// caps が保存済みの揮発性項目を欠いているか (睡眠中に開いて
+/// コントロール一覧が取れていない等)。欠けている間は復元を消費しない。
+fn volatile_restore_incomplete(caps: &Capabilities, saved: &DeviceState) -> bool {
+    saved
+        .settings
+        .keys()
+        .any(|id| is_volatile_setting(id) && caps.setting(id).is_none())
+}
+
+/// 同じ修復を短時間に繰り返さないための判定。書き込み失敗時は
+/// 再読み込みが走り、同じ差分で無限に書き直し続けるのを防ぐ。
+fn should_attempt_repair(
+    last: Option<&(std::time::Instant, Vec<Change>)>,
+    now: std::time::Instant,
+    changes: &[Change],
+) -> bool {
+    match last {
+        Some((at, prev)) if prev.as_slice() == changes => {
+            now.duration_since(*at) >= Duration::from_secs(15)
+        }
+        _ => true,
+    }
+}
+
+/// 診断ログ (`%APPDATA%\DeviceHub\diagnostics.log`)。起床・復元・修復・
+/// 自動化の空振りなど、実機でしか起きない経路の切り分け用。
+/// 1MB を超えたら切り捨てて書き直す。
+pub fn diag_log(msg: &str) {
+    let Some(base) = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    else {
+        return;
+    };
+    let dir = base.join("DeviceHub");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("diagnostics.log");
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{secs}] {msg}\n");
+    use std::io::Write;
+    let oversized = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000);
+    let mut f = if oversized {
+        std::fs::File::create(&path)
+    } else {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+    };
+    if let Ok(f) = &mut f {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// 前回状態の保存用に、揮発性設定 (ポインタ速度・割り当て) の希望値を守る。
 /// デバイスから読んだ値は再接続直後だと既定に戻っており、そのまま保存
-/// すると希望値 (3.0 等) が既定値で上書きされて復元できなくなる。
+/// すると希望値が既定値で上書きされて復元できなくなる。
 /// 希望値の更新は適用成功時 (Msg::Applied の保存) だけが行う。
 fn preserve_volatile_desired(saved: Option<&DeviceState>, st: &DeviceState) -> DeviceState {
+    preserve_volatile_desired_except(saved, st, None)
+}
+
+/// `except` の項目だけは新しい値を希望値として受け入れる (適用直後用)。
+fn preserve_volatile_desired_except(
+    saved: Option<&DeviceState>,
+    st: &DeviceState,
+    except: Option<&str>,
+) -> DeviceState {
     let mut out = st.clone();
-    if let Some(v) = saved.and_then(|s| s.settings.get("pointer_speed")) {
-        out.settings.insert("pointer_speed".to_string(), v.clone());
+    if let Some(saved) = saved {
+        for (id, v) in &saved.settings {
+            if is_periodic_repair_setting(id) && except != Some(id.as_str()) {
+                out.settings.insert(id.clone(), v.clone());
+            }
+        }
     }
     out
 }
 
 /// 起床復元の絞り込み。戻り値は (wake_restore を保留し続けるか, 適用する変更)。
 /// - 保留なし: そのまま。
-/// - まだ寝ている読み (部分的な読み): 保留を続け、適用しない。ここで
-///   消費すると、起きた後の読みで全項目の復元が走ってしまう。
-/// - 起きている読み: スリープで失われる項目だけに絞って消費する。
-///   ボタン割り当てはデバイスに永続化されていて書き直す必要がなく、
-///   読み違いを書き戻す事故も防げる。
+/// - まだ寝ている読み (部分的な読み): 保留を続け、適用しない。
+/// - 起きている読み: 揮発性設定全体 (ポインタ速度・Fn 切替・割り当て)
+///   に絞って消費する。以前はポインタ速度だけだったため、接続先切替や
+///   スリープ復帰でボタン割り当て・Fn 切替が戻らなかった。
 fn wake_restore_filter(
     pending: bool,
     asleep: bool,
@@ -1860,7 +2241,7 @@ fn wake_restore_filter(
         return (true, Vec::new());
     }
     restore.retain(|c| {
-        matches!(c, Change::Setting { id, .. } if id == "pointer_speed" || id == "fn_lock_pin")
+        matches!(c, Change::Setting { id, .. } if is_volatile_setting(id))
     });
     (false, restore)
 }
@@ -2463,11 +2844,23 @@ mod worker_queue_tests {
         let (pending, out) = wake_restore_filter(true, true, vec![speed.clone()]);
         assert!(pending);
         assert!(out.is_empty());
-        // 起きた後の読みで揮発性項目だけに絞って消費する。
+        // 起きた後の読みで揮発性項目全体 (速度・割り当て) を消費する。
         let (pending, out) = wake_restore_filter(true, false, vec![speed, button]);
         assert!(!pending);
+        assert_eq!(out.len(), 2);
+        // 揮発性でない項目 (永続割り当て等) は起床復元に含めない。
+        let persist = Change::Setting {
+            id: "persist_0053".into(),
+            value: SettingValue::Choice(-1),
+        };
+        let fnswap = Change::Setting {
+            id: "fn_swap".into(),
+            value: SettingValue::Bool(true),
+        };
+        let (pending, out) = wake_restore_filter(true, false, vec![persist, fnswap]);
+        assert!(!pending);
         assert_eq!(out.len(), 1);
-        assert!(matches!(&out[0], Change::Setting { id, .. } if id == "pointer_speed"));
+        assert!(matches!(&out[0], Change::Setting { id, .. } if id == "fn_swap"));
     }
 
     #[test]
@@ -2750,6 +3143,76 @@ mod worker_queue_tests {
             },
         ]);
         assert_eq!(stripped.len(), 1);
+    }
+
+    #[test]
+    fn volatile_check_ids_only_pointer_and_nondefault_assignments() {
+        let (_, _, mut st) = demo_kb();
+        st.settings
+            .insert("pointer_speed".into(), SettingValue::Num(3.0));
+        st.settings
+            .insert("reprog_0053".into(), SettingValue::Choice(0x800d));
+        st.settings
+            .insert("reprog_0056".into(), SettingValue::Choice(0));
+        st.settings
+            .insert("fn_swap".into(), SettingValue::Bool(true));
+        st.settings
+            .insert("persist_0053".into(), SettingValue::Choice(-1));
+        let ids = volatile_check_ids(&st);
+        assert!(ids.contains(&"pointer_speed".to_string()));
+        assert!(ids.contains(&"reprog_0053".to_string()));
+        assert!(!ids.contains(&"reprog_0056".to_string()));
+        assert!(!ids.contains(&"fn_swap".to_string()));
+        assert!(!ids.contains(&"persist_0053".to_string()));
+    }
+
+    #[test]
+    fn repair_throttle_blocks_same_changes_for_15s() {
+        let changes = vec![Change::Setting {
+            id: "pointer_speed".into(),
+            value: SettingValue::Num(3.0),
+        }];
+        let t0 = std::time::Instant::now();
+        let last = (t0, changes.clone());
+        assert!(!should_attempt_repair(
+            Some(&last),
+            t0 + Duration::from_secs(5),
+            &changes
+        ));
+        assert!(should_attempt_repair(
+            Some(&last),
+            t0 + Duration::from_secs(16),
+            &changes
+        ));
+        // 別の変更列はすぐ試せる。
+        let other = vec![Change::Setting {
+            id: "reprog_0053".into(),
+            value: SettingValue::Choice(0x800d),
+        }];
+        assert!(should_attempt_repair(Some(&last), t0, &other));
+        assert!(should_attempt_repair(None, t0, &changes));
+    }
+
+    #[test]
+    fn preserve_volatile_keeps_assignment_desired() {
+        let (_, _, cur) = demo_kb();
+        let mut saved = cur.clone();
+        saved
+            .settings
+            .insert("reprog_0053".into(), SettingValue::Choice(0x800d));
+        // 再接続直後の読みは既定 (0)。保存では希望値を守る。
+        let mut read = cur.clone();
+        read.settings
+            .insert("reprog_0053".into(), SettingValue::Choice(0));
+        let out = preserve_volatile_desired(Some(&saved), &read);
+        assert_eq!(out.settings["reprog_0053"].as_choice(), 0x800d);
+        // 適用直後の項目だけは新しい値を受け入れる。
+        let out = preserve_volatile_desired_except(
+            Some(&saved),
+            &read,
+            Some("reprog_0053"),
+        );
+        assert_eq!(out.settings["reprog_0053"].as_choice(), 0);
     }
 
     #[test]

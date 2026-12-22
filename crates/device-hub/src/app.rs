@@ -382,6 +382,8 @@ pub struct Shell {
     pub rec_profile: Option<usize>,
     /// アプリ連動で現在適用中のアクション列 (desired と比較して遷移判定)。
     pub proc_applied: Vec<crate::procmon::AutoAction>,
+    /// 未検出で失敗した自動化アクション列と時刻 (再試行の間引き用)。
+    pub proc_failed: Option<(Vec<crate::procmon::AutoAction>, std::time::Instant)>,
     /// デバイスが受理可能になるまで保留したプリセット適用。
     pub proc_pending_presets: Vec<crate::prefs::PresetRef>,
     /// Easy-Switch 連動の消失推測の監視状態 (procmon)。
@@ -562,6 +564,11 @@ impl Shell {
                         let alive = this
                             .update(cx, |this, _cx| {
                                 this.hub.scan();
+                                // 復帰時点で既に起きていると遷移検知が
+                                // 空振りするため、強制復元と自動化再適用を行う。
+                                this.hub.resume_repair();
+                                this.proc_applied.clear();
+                                this.proc_failed = None;
                                 this.hub.poll_wake();
                             })
                             .is_ok();
@@ -767,6 +774,7 @@ impl Shell {
             test: Default::default(),
             rec_profile: None,
             proc_applied: vec![],
+            proc_failed: None,
             proc_pending_presets: vec![],
             host_follow_watch: Default::default(),
             proc_device_watch: Default::default(),

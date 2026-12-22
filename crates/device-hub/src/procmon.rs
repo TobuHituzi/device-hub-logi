@@ -245,23 +245,28 @@ pub struct ProcDeviceWatch {
     prev_asleep: std::collections::HashMap<String, bool>,
 }
 
-/// プリセット適用の変更列に、揮発性設定 (ポインタ速度) を必ず含める。
-/// 差分計算の元になる現在状態は起床・再接続直後だと古い値 (適用済みの
-/// 3.0) のままのことがあり、差分なしと誤認して書き戻しが消えるため。
-/// ポインタ速度は揮発性 (フラッシュに書かない) なので、同じ値の
-/// 書き込みを繰り返しても害はない。
+/// プリセット適用の変更列に、揮発性設定 (ポインタ速度・Fn 切替・
+/// ボタン割り当て) を必ず含める。差分計算の元になる現在状態は起床・
+/// 再接続直後だと古い値 (適用済みの値) のままのことがあり、差分なしと
+/// 誤認して書き戻しが消えるため。揮発性設定は同じ値の書き込みを
+/// 繰り返しても害はない。手動専用設定は含めない。
 fn ensure_volatile_preset_changes(
     mut changes: Vec<Change>,
-    pointer_speed: Option<SettingValue>,
+    volatile: &[(String, SettingValue)],
 ) -> Vec<Change> {
-    if let Some(v) = pointer_speed {
+    for (id, value) in volatile {
+        if crate::store::is_manual_only_setting(id)
+            || !crate::store::is_volatile_setting(id)
+        {
+            continue;
+        }
         if !changes
             .iter()
-            .any(|c| matches!(c, Change::Setting { id, .. } if id == "pointer_speed"))
+            .any(|c| matches!(c, Change::Setting { id: cid, .. } if cid == id))
         {
             changes.push(Change::Setting {
-                id: "pointer_speed".to_string(),
-                value: v,
+                id: id.clone(),
+                value: value.clone(),
             });
         }
     }
@@ -475,13 +480,18 @@ impl Shell {
         // 永続割り当て・接続先・キー無効化は diff_changes が除外する。
         target.profile.active = cur.profile.active;
         // 揮発性設定は現在状態が古くても必ず書き戻す (起床・再接続直後の
-        // 差分なし誤認を防ぐ)。
-        let volatile = caps
-            .setting("pointer_speed")
-            .and_then(|_| target.settings.get("pointer_speed").cloned());
+        // 差分なし誤認を防ぐ。ポインタ速度だけでなく割り当て・Fn 切替も)。
+        let volatile: Vec<(String, SettingValue)> = target
+            .settings
+            .iter()
+            .filter(|(id, _)| {
+                crate::store::is_volatile_setting(id) && caps.setting(id).is_some()
+            })
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
         let changes = ensure_volatile_preset_changes(
             crate::store::diff_changes(&caps, &cur, &target),
-            volatile,
+            &volatile,
         );
         let n = changes.len();
         let (sent, held) = self.apply_changes(&id, changes);
@@ -491,12 +501,50 @@ impl Shell {
     /// 旧プロファイル名で適用 (バンドル全体を全対象デバイスへ流す)。
     /// 戻り値は (送れた件数, 保留した件数, 全件数)。見つからなければ None。
     fn apply_profile_named(&mut self, name: &str) -> Option<(usize, usize, usize)> {
-        let profile = self
+        let Some(profile) = self
             .prefs
             .profiles
             .iter()
             .find(|p| p.name == name)
-            .cloned()?;
+            .cloned()
+        else {
+            // 旧プロファイルが無い場合、同名のプリセットがあればそれを
+            // 各デバイスへ適用する (移行支援)。プリセット形式へ移行した
+            // 後も自動化ルールが旧プロファイル名を指したままだと、起床・
+            // 接続先切替の再適用が空振りして全体が反映されなかった。
+            let mut refs: Vec<PresetRef> = Vec::new();
+            for d in &self.hub.devices {
+                if crate::presets::list(&d.model)
+                    .iter()
+                    .any(|x| x.name == name)
+                {
+                    refs.push(PresetRef {
+                        device: d.id.0.clone(),
+                        model: d.model.clone(),
+                        preset: name.to_string(),
+                    });
+                }
+            }
+            if refs.is_empty() {
+                crate::store::diag_log(&format!(
+                    "automation profile not found (no same-name preset): {name}"
+                ));
+                return None;
+            }
+            crate::store::diag_log(&format!(
+                "automation profile {name} migrated to {} same-name preset(s)",
+                refs.len()
+            ));
+            let (mut sent, mut held, mut n) = (0usize, 0usize, 0usize);
+            for r in &refs {
+                if let Some((s2, h2, n2)) = self.apply_preset_ref(r) {
+                    sent += s2;
+                    held += h2;
+                    n += n2;
+                }
+            }
+            return Some((sent, held, n));
+        };
         let (mut sent, mut held, mut n) = (0usize, 0usize, 0usize);
         for t in &profile.devices {
             let id = DeviceId(t.device.clone());
@@ -682,6 +730,7 @@ impl Shell {
             // 休眠→覚醒・再接続・ホスト切替復帰では設定が戻っている可能性がある
             // ため、現在の前面ルールを再適用させる。
             self.proc_applied.clear();
+            self.proc_failed = None;
         }
         let fg = foreground_app().filter(|s| !s.is_empty());
         if fg != self.proc_fg {
@@ -694,13 +743,24 @@ impl Shell {
         if desired == self.proc_applied {
             return;
         }
+        // 直前に未検出で失敗した列は 30 秒あけて再試行する (毎 tick の
+        // トースト連打を防ぎつつ、プリセットを作り直したら拾えるように)。
+        if let Some((failed, at)) = &self.proc_failed {
+            if *failed == desired && at.elapsed() < std::time::Duration::from_secs(30) {
+                return;
+            }
+        }
         // 遷移したら、前の遷移で保留したプリセットは捨てる (古い適用をしない)。
         self.proc_pending_presets.clear();
         let mut msgs: Vec<String> = vec![];
+        let mut any_missing = false;
         for action in &desired {
             let res = self.apply_action(action);
             let detail = match res {
-                None => "未検出".to_string(),
+                None => {
+                    any_missing = true;
+                    "未検出 (自動化の設定を確認してください)".to_string()
+                }
                 Some((sent, held, n)) => {
                     if held > 0 {
                         if sent > 0 {
@@ -715,9 +775,17 @@ impl Shell {
             };
             msgs.push(format!("適用{} {detail}", action.label()));
         }
-        // 未検出のプリセット/プロファイルも「適用済み」として記録する
-        // (毎 tick トーストを出し続けないため。作り直したら前面切替で拾う)。
-        self.proc_applied = desired;
+        if any_missing {
+            // 未検出を「適用済み」にしない。記録すると起床・接続先切替の
+            // 再適用でも空振りが確定してしまう。30 秒あけて再試行する。
+            self.proc_failed = Some((desired.clone(), std::time::Instant::now()));
+            crate::store::diag_log(&format!(
+                "automation action missing, will retry: {msgs:?}"
+            ));
+        } else {
+            self.proc_failed = None;
+            self.proc_applied = desired;
+        }
         if !msgs.is_empty() {
             self.toast(format!("{} — {fg}", msgs.join(" → ")), false, cx);
         }
@@ -932,23 +1000,35 @@ mod tests {
     }
 
     #[test]
-    fn ensure_volatile_preset_changes_always_writes_pointer_speed() {
-        // 現在状態が古い (差分なし) でもポインタ速度は書く。
-        let out = ensure_volatile_preset_changes(vec![], Some(SettingValue::Num(3.0)));
-        assert_eq!(out.len(), 1);
-        assert!(matches!(
-            &out[0],
+    fn ensure_volatile_preset_changes_always_writes_volatile() {
+        // 現在状態が古い (差分なし) でも揮発性設定は全部書く。
+        let volatile = vec![
+            ("pointer_speed".to_string(), SettingValue::Num(3.0)),
+            ("reprog_0053".to_string(), SettingValue::Choice(0x800d)),
+            ("fn_swap".to_string(), SettingValue::Bool(true)),
+            // 手動専用は混ぜない。
+            ("persist_0053".to_string(), SettingValue::Choice(-1)),
+            ("host_switch".to_string(), SettingValue::Choice(1)),
+        ];
+        let out = ensure_volatile_preset_changes(vec![], &volatile);
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().any(|c| matches!(
+            c,
             Change::Setting { id, value } if id == "pointer_speed" && value.as_num() == 3.0
-        ));
+        )));
+        assert!(out.iter().any(|c| matches!(
+            c,
+            Change::Setting { id, .. } if id == "reprog_0053"
+        )));
         // 既に差分に含まれていれば重複させない。
         let existing = Change::Setting {
             id: "pointer_speed".into(),
             value: SettingValue::Num(3.0),
         };
-        let out = ensure_volatile_preset_changes(vec![existing], Some(SettingValue::Num(3.0)));
-        assert_eq!(out.len(), 1);
-        // プリセットにポインタ速度が無ければ何も足さない。
-        let out = ensure_volatile_preset_changes(vec![], None);
+        let out = ensure_volatile_preset_changes(vec![existing], &volatile);
+        assert_eq!(out.len(), 3);
+        // 揮発性設定が無ければ何も足さない。
+        let out = ensure_volatile_preset_changes(vec![], &[]);
         assert!(out.is_empty());
     }
 
