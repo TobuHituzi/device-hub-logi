@@ -505,6 +505,7 @@ impl Session {
             let got_host = r[2];
             if got_cid == cid && (host == 0xFF || got_host == host) {
                 return Ok(PersistAction {
+                    host: got_host,
                     action: r[3],
                     value: u16::from_be_bytes([r[4], r[5]]),
                     modifier: r[6],
@@ -700,6 +701,8 @@ impl Session {
 /// 0x1C00 fn3 の永続割り当て 1 件。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PersistAction {
+    /// fn3 応答の host バイト (host=0xFF 指定時は解決済みの現在 host)。
+    pub host: u8,
     pub action: u8,
     pub value: u16,
     pub modifier: u8,
@@ -747,10 +750,36 @@ fn apply_disable_bit(current: u8, bit: u8, on: bool) -> u8 {
     }
 }
 
-/// 永続割り当ての読み取り値 (action, value, status) → 選択肢の値 (i64)。
-/// status bit0 が 0 なら既定 (0)、action == 0 なら無効 (-1)、それ以外は (action << 16) | value。
-fn persist_encode(action: u8, value: u16, status: u8) -> i64 {
-    if status & 0x01 == 0 {
+/// MX Ergo (0x1C00) の既定割り当て (CID → (action, value))。実機実測
+/// (brief-045.md)。fn5 リセット後の「既定」状態 (status bit0 = 0) では
+/// ファーム内部ラッチが壊れて戻るボタンが無反応になることがあり
+/// (2026-12-22 実機確認)、既定値を fn4 で明示書き込みすると直る。
+/// 明示書き込み後は status bit0 = 1 になるため、表示・検証では
+/// この表と一致するものを「既定」として扱う。
+fn persist_default(cid: u16) -> Option<(u8, u16)> {
+    Some(match cid {
+        0x0050 => (2, 0x0001),
+        0x0051 => (2, 0x0002),
+        0x0052 => (2, 0x0004),
+        0x0053 => (2, 0x0008),
+        0x0056 => (2, 0x0010),
+        0x00ED => (2, 0x2000),
+        0x005B => (6, 0x4000),
+        0x005D => (6, 0x8000),
+        _ => return None,
+    })
+}
+
+fn persist_is_default(cid: u16, action: u8, value: u16) -> bool {
+    persist_default(cid) == Some((action, value))
+}
+
+/// 永続割り当ての読み取り値 → 選択肢の値 (i64)。
+/// status bit0 が 0 なら既定 (0)。status bit0 = 1 でも (action, value) が
+/// 既定表と一致すれば明示既定として 0。action == 0 なら無効 (-1)、
+/// それ以外は (action << 16) | value。
+fn persist_encode(cid: u16, action: u8, value: u16, status: u8) -> i64 {
+    if status & 0x01 == 0 || persist_is_default(cid, action, value) {
         0
     } else if action == 0 {
         -1
@@ -759,7 +788,7 @@ fn persist_encode(action: u8, value: u16, status: u8) -> i64 {
     }
 }
 
-/// 永続割り当ての選択肢の値 (i64) → 書き込み内容 (None = fn5 リセット、Some((action, value)) = fn4)。
+/// 永続割り当ての選択肢の値 (i64) → 書き込み内容 (None = fn5 リセット後に既定値を明示書き込み、Some((action, value)) = fn4)。
 fn persist_decode(choice: i64) -> HubResult<Option<(u8, u16)>> {
     if choice == 0 {
         return Ok(None);
@@ -792,9 +821,11 @@ fn persist_action_allowed(caps: u16, action: u8) -> bool {
 }
 
 /// 書き込み後の fn3 読み戻しが選択値と一致するか。
-fn persist_matches(choice: i64, got: &PersistAction) -> bool {
+/// choice = 0 (既定) は status bit0 = 0、または既定値を明示書き込み済み
+/// (status bit0 = 1 だが (action, value) が既定表と一致) のどちらでも真。
+fn persist_matches(cid: u16, choice: i64, got: &PersistAction) -> bool {
     if choice == 0 {
-        got.status & 0x01 == 0
+        got.status & 0x01 == 0 || persist_is_default(cid, got.action, got.value)
     } else if choice == -1 {
         got.action == 0
     } else {
@@ -802,6 +833,110 @@ fn persist_matches(choice: i64, got: &PersistAction) -> bool {
         let value = (choice & 0xFFFF) as u16;
         got.action == action && got.value == value
     }
+}
+
+/// 自動修復の判定: status bit0 = 0 (未リマップ = 既定) で action がある
+/// ものだけ。status bit0 = 1 (明示書き込み済み/カスタム) と
+/// action == 0 (空) は書かない。
+fn persist_needs_explicit_repair(a: &PersistAction) -> bool {
+    a.status & 0x01 == 0 && a.action != 0
+}
+
+/// マウスの永続割り当てが「既定」状態なら、同じ action/value/modifier を
+/// 現在 host へ fn4 で明示書き込みして内部ラッチを直す (2026-12-22 実機:
+/// fn5 リセット後の既定状態で戻るボタンが無反応になり、明示書き込みで
+/// 復旧。読み戻しには異常が現れない)。書き込み後は status bit0 = 1 に
+/// なるため cid/host ごとに実質 1 回だけ。失敗は非致命で元の値を返す。
+fn repair_persist_if_default(session: &Session, cid: u16, a: PersistAction) -> PersistAction {
+    if !persist_needs_explicit_repair(&a) || a.host == 0xFF {
+        return a;
+    }
+    if session
+        .set_persistent_action(cid, a.host, a.action, a.value, a.modifier)
+        .is_err()
+    {
+        return a;
+    }
+    session.persistent_action(cid, a.host).unwrap_or(a)
+}
+
+/// 永続割り当ての適用 (全 host、読み戻し検証つき、最大 3 回)。
+/// choice = 0 (既定) は fn5 リセットだけで終わらせず、各 host で
+/// fn5 → fn3 で既定値を読む → 同じ値を fn4 で明示書き込む。fn5 直後の
+/// 既定状態のままにすると内部ラッチが壊れてボタンが無反応になることが
+/// あるため (2026-12-22 実機確認)。既定が空 (action == 0) の場合は
+/// 明示書き込みすると無効化になってしまうので書かない。
+fn apply_persist_choice(
+    session: &Session,
+    cid: u16,
+    targets: &[u8],
+    choice: i64,
+    decoded: Option<(u8, u16)>,
+) -> HubResult<PersistAction> {
+    for _ in 0..3 {
+        for &h in targets {
+            match decoded {
+                None => {
+                    session.reset_persistent_action(cid, h)?;
+                    let def = session.persistent_action(cid, h)?;
+                    if def.action != 0 {
+                        session.set_persistent_action(
+                            cid,
+                            def.host,
+                            def.action,
+                            def.value,
+                            def.modifier,
+                        )?;
+                    }
+                }
+                Some((action, val)) => {
+                    session.set_persistent_action(cid, h, action, val, 0)?;
+                }
+            }
+        }
+        let got = session.persistent_action(cid, 0xFF)?;
+        if persist_matches(cid, choice, &got) {
+            return Ok(got);
+        }
+    }
+    Err(HubError::Protocol(
+        "永続割り当ての読み戻しが一致しない".into(),
+    ))
+}
+
+/// 0x1C00 の初期読み。マウスでは既定状態のものを明示書き込みで修復する。
+/// 非対応・取得失敗は None (open/read を落とさない)。
+fn load_persist_state(session: &Session, is_mouse: bool) -> Option<PersistState> {
+    if !session.has(F_PERSISTENT_REMAPPABLE) {
+        return None;
+    }
+    let (Ok(caps), Ok((_count, host_count)), Ok(cids)) = (
+        session.persistent_caps(),
+        session.persistent_info(),
+        session.persistent_cids(),
+    ) else {
+        return None;
+    };
+    if cids.is_empty() {
+        return None;
+    }
+    let mut actions = BTreeMap::new();
+    for &cid in &cids {
+        if let Ok(a) = session.persistent_action(cid, 0xFF) {
+            let a = if is_mouse {
+                repair_persist_if_default(session, cid, a)
+            } else {
+                a
+            };
+            actions.insert(cid, a);
+        }
+    }
+    Some(PersistState {
+        caps,
+        host_count,
+        cids,
+        actions,
+    })
 }
 
 /// 永続割り当てのキーボード選択肢 (HID usage page 7)。
@@ -890,7 +1025,7 @@ fn persist_keyboard_options() -> Vec<ChoiceOpt> {
 }
 
 /// 0x1C00 caps と現在値から UI 用の選択肢一覧を作る。
-fn persist_options_for(caps: u16, current: Option<&PersistAction>) -> Vec<ChoiceOpt> {
+fn persist_options_for(caps: u16, cid: u16, current: Option<&PersistAction>) -> Vec<ChoiceOpt> {
     let mut opts = vec![ChoiceOpt::new(0, "既定"), ChoiceOpt::new(-1, "無効")];
     if caps & (1 << 1) != 0 {
         for (mask, name) in [
@@ -915,19 +1050,22 @@ fn persist_options_for(caps: u16, current: Option<&PersistAction>) -> Vec<Choice
         opts.extend(persist_keyboard_options());
     }
     if let Some(cur) = current.filter(|a| a.status & 0x01 != 0) {
-        let enc = persist_encode(cur.action, cur.value, cur.status);
-        let label = format!(
-            "現在 (action {} / value {:04X} / 修飾 {:02X})",
-            cur.action, cur.value, cur.modifier
-        );
-        if cur.modifier != 0 {
-            if let Some(existing) = opts.iter_mut().find(|o| o.value == enc) {
-                existing.label = label;
-            } else {
+        let enc = persist_encode(cid, cur.action, cur.value, cur.status);
+        // 明示既定 (enc = 0) は「既定」選択肢で表せるので現在ラベルを足さない。
+        if enc != 0 {
+            let label = format!(
+                "現在 (action {} / value {:04X} / 修飾 {:02X})",
+                cur.action, cur.value, cur.modifier
+            );
+            if cur.modifier != 0 {
+                if let Some(existing) = opts.iter_mut().find(|o| o.value == enc) {
+                    existing.label = label;
+                } else {
+                    opts.push(ChoiceOpt::new(enc, label));
+                }
+            } else if !opts.iter().any(|o| o.value == enc) {
                 opts.push(ChoiceOpt::new(enc, label));
             }
-        } else if !opts.iter().any(|o| o.value == enc) {
-            opts.push(ChoiceOpt::new(enc, label));
         }
     }
     opts
@@ -993,7 +1131,7 @@ fn is_mouse_device(kind: DeviceKind, controls: &[ReprogControl]) -> bool {
 /// マウスのコントロールに対して正規化書き込み (divert/persist/rawXY 解除) を
 /// 行うべきかと、書き込むタスク ID を返す純粋判定。
 /// - キー割り当て中 (`key_assigned == true`) はホスト転送を維持するため `None`。
-/// - 読み戻しが既定 (`tid == 0` または `tid == cid`) でも内部ラッチ解除のため
+/// - 読み戻しが既定 (`tid == 0` または `tid == cid`) でも divert/persist/rawXY を確実に落とすため
 ///   `Some(cid)` を返す。
 /// - 別のカスタム割り当て (`tid != 0 && tid != cid`) は壊さないよう `Some(tid)`。
 fn mouse_normalize_target(cid: u16, _flags: u8, tid: u16, key_assigned: bool) -> Option<u16> {
@@ -1026,8 +1164,11 @@ fn refetch_controls_if_empty(
 }
 
 /// マウス系コントロールを正規化書き戻しする (キー割り当て中はスキップ)。
-/// 実機 (MX Ergo): 読み戻しが flags=0x00 tid=0x0000 で既定に見えていても
-/// 戻るボタンが無反応になり、fn3 書き込み自体で復旧したため、既定に見えても書く。
+/// divert/persist/rawXY の残留を落とすためのもので、既定に見えても書く。
+/// なお 2026-12-22 実機確認では、戻るボタン無反応はこの fn3 正規化では
+/// 直らず、原因は 0x1C00 の fn5 リセット後の既定状態でファーム内部
+/// ラッチが壊れることだった (永続割り当ての明示書き込みで復旧。
+/// repair_persist_if_default 参照)。
 fn normalize_mouse_controls(
     session: &Session,
     controls: &[ReprogControl],
@@ -1505,7 +1646,7 @@ pub fn open(
         let kind = drv.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
         if is_mouse_device(kind, &controls) {
             // open 直後はキー割り当ての記憶 (key_assign) が空なので、全コントロールを
-            // 正規化書き戻しする (divert/persist/rawXY 解除 + 内部ラッチ掃除)。
+            // 正規化書き戻しする (divert/persist/rawXY 解除)。
             // キー割り当てが前回状態復元/自動化で必要な場合は、読み込み後の差分適用で
             // 再設定される。
             normalize_mouse_controls(&drv.session, &controls, &drv.key_assign);
@@ -1527,26 +1668,17 @@ pub fn open(
         *drv.controls.lock().unwrap_or_else(|p| p.into_inner()) = controls;
     }
     // 0x1C00: 永続割り当ての初期読み (失敗しても open は落とさない)。
-    if drv.session.has(F_PERSISTENT_REMAPPABLE) {
-        if let (Ok(pcaps), Ok((_count, host_count)), Ok(cids)) = (
-            drv.session.persistent_caps(),
-            drv.session.persistent_info(),
-            drv.session.persistent_cids(),
-        ) {
-            if !cids.is_empty() {
-                let mut actions = BTreeMap::new();
-                for &cid in &cids {
-                    if let Ok(a) = drv.session.persistent_action(cid, 0xFF) {
-                        actions.insert(cid, a);
-                    }
-                }
-                *drv.persist.lock().unwrap_or_else(|p| p.into_inner()) = Some(PersistState {
-                    caps: pcaps,
-                    host_count,
-                    cids,
-                    actions,
-                });
-            }
+    // マウスでは既定状態のものを明示書き込みで修復する (戻る無反応対策)。
+    {
+        let kind = drv.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+        let controls = drv
+            .controls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let is_mouse = is_mouse_device(kind, &controls);
+        if let Some(ps) = load_persist_state(&drv.session, is_mouse) {
+            *drv.persist.lock().unwrap_or_else(|p| p.into_inner()) = Some(ps);
         }
     }
     // 0x4521: キー無効化の対応マスクをキャッシュ。
@@ -1972,7 +2104,7 @@ impl DeviceDriver for HidppDriver {
                 section::CLICK
             };
             for &cid in &ps.cids {
-                let opts = persist_options_for(ps.caps, ps.actions.get(&cid));
+                let opts = persist_options_for(ps.caps, cid, ps.actions.get(&cid));
                 let mut s = SettingSpec::choice(
                     &format!("persist_{cid:04x}"),
                     sec,
@@ -2018,6 +2150,21 @@ impl DeviceDriver for HidppDriver {
                 settings.insert("host_switch".to_string(), SettingValue::Choice(current as i64));
             }
         }
+        let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+        let controls = refetch_controls_if_empty(&self.session, &self.controls);
+        let is_mouse = self.is_mouse(&controls);
+        // 睡眠中に open して初期読みが失敗していた場合、起床後の read で
+        // 永続割り当てを取り直す (マウスの自動修復を効かせるため)。
+        let persist_missing = self
+            .persist
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none();
+        if is_mouse && persist_missing {
+            if let Some(ps) = load_persist_state(&self.session, true) {
+                *self.persist.lock().unwrap_or_else(|p| p.into_inner()) = Some(ps);
+            }
+        }
         let persist_cids = self
             .persist
             .lock()
@@ -2027,16 +2174,20 @@ impl DeviceDriver for HidppDriver {
             .unwrap_or_default();
         for cid in persist_cids {
             if let Ok(a) = self.session.persistent_action(cid, 0xFF) {
-                let choice = persist_encode(a.action, a.value, a.status);
+                // マウスでは既定状態のものを明示書き込みで修復する
+                // (書き込み後は status = 1 になるため実質 1 回だけ)。
+                let a = if is_mouse {
+                    repair_persist_if_default(&self.session, cid, a)
+                } else {
+                    a
+                };
+                let choice = persist_encode(cid, a.action, a.value, a.status);
                 settings.insert(format!("persist_{cid:04x}"), SettingValue::Choice(choice));
                 if let Some(ps) = self.persist.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
                     ps.actions.insert(cid, a);
                 }
             }
         }
-        let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
-        let controls = refetch_controls_if_empty(&self.session, &self.controls);
-        let is_mouse = self.is_mouse(&controls);
         for c in &controls {
             if let Ok((flags, tid)) = self.session.control_reporting(c.cid) {
                 let can_disable = kind == DeviceKind::Keyboard && c.divertable();
@@ -2183,32 +2334,17 @@ impl DeviceDriver for HidppDriver {
                     } else {
                         (0..host_count).collect()
                     };
-                    for _ in 0..3 {
-                        for &h in &targets {
-                            match decoded {
-                                None => self.session.reset_persistent_action(cid, h)?,
-                                Some((action, val)) => {
-                                    self.session
-                                        .set_persistent_action(cid, h, action, val, 0)?;
-                                }
-                            }
-                        }
-                        let got = self.session.persistent_action(cid, 0xFF)?;
-                        if persist_matches(choice, &got) {
-                            if let Some(ps) = self
-                                .persist
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .as_mut()
-                            {
-                                ps.actions.insert(cid, got);
-                            }
-                            return Ok(());
-                        }
+                    let got =
+                        apply_persist_choice(&self.session, cid, &targets, choice, decoded)?;
+                    if let Some(ps) = self
+                        .persist
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_mut()
+                    {
+                        ps.actions.insert(cid, got);
                     }
-                    Err(HubError::Protocol(
-                        "永続割り当ての読み戻しが一致しない".into(),
-                    ))
+                    Ok(())
                 }
                 _ => {
                     // reprog_{cid:04x} = ボタン・キーの割り当て変更。
@@ -2977,11 +3113,24 @@ mod tests {
 
     #[test]
     fn persist_encode_decode_roundtrip() {
-        assert_eq!(persist_encode(2, 0x0010, 0x00), 0); // status bit0 == 0 → 既定
-        assert_eq!(persist_encode(0, 0x0000, 0x01), -1); // Empty → 無効
-        assert_eq!(persist_encode(2, 0x0010, 0x01), (2 << 16) | 0x0010);
-        assert_eq!(persist_encode(6, 0x4000, 0x01), (6 << 16) | 0x4000);
-        assert_eq!(persist_encode(1, 0x0006, 0x01), (1 << 16) | 0x0006);
+        assert_eq!(persist_encode(0x0053, 2, 0x0008, 0x00), 0); // status bit0 == 0 → 既定
+        // 明示既定 (status = 1 だが既定表と一致) も既定として表示する。
+        assert_eq!(persist_encode(0x0053, 2, 0x0008, 0x01), 0);
+        assert_eq!(persist_encode(0x005B, 6, 0x4000, 0x01), 0);
+        assert_eq!(persist_encode(0x00ED, 2, 0x2000, 0x01), 0);
+        assert_eq!(persist_encode(0x0053, 0, 0x0000, 0x01), -1); // Empty → 無効
+        // 既定表と違う値・表に無い CID はカスタムとしてそのまま出す。
+        assert_eq!(persist_encode(0x0053, 2, 0x0010, 0x01), (2 << 16) | 0x0010);
+        assert_eq!(persist_encode(0x005D, 6, 0x4000, 0x01), (6 << 16) | 0x4000);
+        assert_eq!(persist_encode(0x9999, 2, 0x0008, 0x01), (2 << 16) | 0x0008);
+        assert_eq!(persist_encode(0x0053, 1, 0x0006, 0x01), (1 << 16) | 0x0006);
+        // 既定表 (MX Ergo 実測)。
+        assert_eq!(persist_default(0x0050), Some((2, 0x0001)));
+        assert_eq!(persist_default(0x0051), Some((2, 0x0002)));
+        assert_eq!(persist_default(0x0052), Some((2, 0x0004)));
+        assert_eq!(persist_default(0x0056), Some((2, 0x0010)));
+        assert_eq!(persist_default(0x005D), Some((6, 0x8000)));
+        assert_eq!(persist_default(0x00D4), None);
 
         assert_eq!(persist_decode(0).unwrap(), None);
         assert_eq!(persist_decode(-1).unwrap(), Some((0, 0)));
@@ -3009,15 +3158,20 @@ mod tests {
 
     #[test]
     fn persist_matches_verification() {
-        let def = PersistAction { action: 2, value: 8, modifier: 0, status: 0 };
-        let empty = PersistAction { action: 0, value: 0, modifier: 0, status: 1 };
-        let fwd = PersistAction { action: 2, value: 0x10, modifier: 0, status: 1 };
-        assert!(persist_matches(0, &def));
-        assert!(!persist_matches(0, &fwd));
-        assert!(persist_matches(-1, &empty));
-        assert!(!persist_matches(-1, &fwd));
-        assert!(persist_matches((2 << 16) | 0x10, &fwd));
-        assert!(!persist_matches((2 << 16) | 0x08, &fwd));
+        let def = PersistAction { host: 0, action: 2, value: 8, modifier: 0, status: 0 };
+        // 明示既定: status = 1 だが戻る (0x0053) の既定値そのもの。
+        let explicit_def = PersistAction { host: 0, action: 2, value: 8, modifier: 0, status: 1 };
+        let empty = PersistAction { host: 0, action: 0, value: 0, modifier: 0, status: 1 };
+        let fwd = PersistAction { host: 0, action: 2, value: 0x10, modifier: 0, status: 1 };
+        assert!(persist_matches(0x0053, 0, &def));
+        assert!(persist_matches(0x0053, 0, &explicit_def));
+        // 同じ値でも進む (0x0056、既定 0x0010) にとってはカスタム。
+        assert!(!persist_matches(0x0056, 0, &explicit_def));
+        assert!(!persist_matches(0x0053, 0, &fwd));
+        assert!(persist_matches(0x0053, -1, &empty));
+        assert!(!persist_matches(0x0053, -1, &fwd));
+        assert!(persist_matches(0x0053, (2 << 16) | 0x10, &fwd));
+        assert!(!persist_matches(0x0053, (2 << 16) | 0x08, &fwd));
     }
 
     #[test]
@@ -3039,7 +3193,7 @@ mod tests {
     #[test]
     fn persist_options_gates_by_caps_and_surfaces_modifier() {
         // mouse + horiz only (no keyboard)
-        let opts = persist_options_for(0x0022, None);
+        let opts = persist_options_for(0x0022, 0x0053, None);
         assert!(opts.iter().any(|o| o.value == 0));
         assert!(opts.iter().any(|o| o.value == -1));
         assert!(opts.iter().any(|o| o.value == (2 << 16) | 0x2000));
@@ -3047,8 +3201,8 @@ mod tests {
         assert!(!opts.iter().any(|o| o.value == (1 << 16) | 0x04));
 
         // modifier != 0 (Ctrl+C) surfaced with modifier label
-        let ctrl_c = PersistAction { action: 1, value: 0x0006, modifier: 0x01, status: 1 };
-        let opts_mod = persist_options_for(0x0023, Some(&ctrl_c));
+        let ctrl_c = PersistAction { host: 0, action: 1, value: 0x0006, modifier: 0x01, status: 1 };
+        let opts_mod = persist_options_for(0x0023, 0x0053, Some(&ctrl_c));
         let found = opts_mod
             .iter()
             .find(|o| o.value == (1 << 16) | 0x0006)
@@ -3056,13 +3210,20 @@ mod tests {
         assert!(found.label.contains("修飾 01"), "{}", found.label);
 
         // unknown remapped action appended
-        let unknown = PersistAction { action: 7, value: 0x00E9, modifier: 0, status: 1 };
-        let opts_unk = persist_options_for(0x0023, Some(&unknown));
+        let unknown = PersistAction { host: 0, action: 7, value: 0x00E9, modifier: 0, status: 1 };
+        let opts_unk = persist_options_for(0x0023, 0x0053, Some(&unknown));
         let found_unk = opts_unk
             .iter()
             .find(|o| o.value == (7 << 16) | 0x00E9)
             .unwrap();
         assert!(found_unk.label.contains("action 7 / value 00E9"));
+
+        // 明示既定 (status = 1、既定値そのもの) では「現在」ラベルを足さない。
+        let explicit_def = PersistAction { host: 0, action: 2, value: 0x0008, modifier: 0, status: 1 };
+        let opts_def = persist_options_for(0x0022, 0x0053, Some(&explicit_def));
+        assert!(!opts_def.iter().any(|o| o.label.contains("現在")));
+        let def_opt = opts_def.iter().find(|o| o.value == 0).unwrap();
+        assert_eq!(def_opt.label, "既定");
     }
 
     #[test]
@@ -3073,7 +3234,7 @@ mod tests {
         ch.mock_reply(&frame(4, 11, 0x30 | SW_ID, &[0x00, 0x50, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00]));
         ch.mock_reply(&frame(4, 11, 0x30 | SW_ID, &[0x00, 0x53, 0x00, 0x02, 0x00, 0x10, 0x00, 0x01]));
         let a = s.persistent_action(0x0053, 0x00).unwrap();
-        assert_eq!(a, PersistAction { action: 2, value: 0x0010, modifier: 0, status: 1 });
+        assert_eq!(a, PersistAction { host: 0, action: 2, value: 0x0010, modifier: 0, status: 1 });
 
         let base = ch.mock_sent().len();
         ch.mock_reply(&frame(4, 11, 0x40 | SW_ID, &[]));
@@ -3089,6 +3250,103 @@ mod tests {
             &sent[base + 1][..7],
             &[0x11, 4, 11, 0x50 | SW_ID, 0x00, 0x53, 1]
         );
+    }
+
+    #[test]
+    fn persist_repair_only_writes_default_state() {
+        let (s, ch) = mock_session(4);
+        *s.features.lock().unwrap() = Some(BTreeMap::from([(F_PERSISTENT_REMAPPABLE, 11u8)]));
+        let def = PersistAction { host: 0, action: 2, value: 0x0008, modifier: 0, status: 0 };
+        let explicit = PersistAction { status: 1, ..def };
+        let empty = PersistAction { host: 0, action: 0, value: 0, modifier: 0, status: 0 };
+        assert!(persist_needs_explicit_repair(&def));
+        assert!(!persist_needs_explicit_repair(&explicit));
+        assert!(!persist_needs_explicit_repair(&empty));
+
+        // 既定状態: 現在 host へ同じ値を fn4 で明示書き込みし、読み戻す。
+        let base = ch.mock_sent().len();
+        ch.mock_reply(&frame(4, 11, 0x40 | SW_ID, &[]));
+        ch.mock_reply(&frame(4, 11, 0x30 | SW_ID, &[0x00, 0x53, 0x00, 0x02, 0x00, 0x08, 0x00, 0x01]));
+        let repaired = repair_persist_if_default(&s, 0x0053, def);
+        assert_eq!(repaired, explicit);
+        let sent = ch.mock_sent();
+        assert_eq!(
+            &sent[base][..11],
+            &[0x11, 4, 11, 0x40 | SW_ID, 0x00, 0x53, 0, 2, 0x00, 0x08, 0]
+        );
+
+        // status = 1 / action = 0 は書かない。
+        let base = ch.mock_sent().len();
+        assert_eq!(repair_persist_if_default(&s, 0x0053, explicit), explicit);
+        assert_eq!(repair_persist_if_default(&s, 0x0053, empty), empty);
+        assert_eq!(ch.mock_sent().len(), base);
+
+        // 書き込み失敗は非致命で元の値を返す。
+        ch.mock_reply(&[0x11, 4, 0xFF, 11, 0x40 | SW_ID, 2]);
+        assert_eq!(repair_persist_if_default(&s, 0x0053, def), def);
+    }
+
+    #[test]
+    fn apply_persist_default_resets_then_explicitly_writes_each_host() {
+        let (s, ch) = mock_session(4);
+        *s.features.lock().unwrap() = Some(BTreeMap::from([(F_PERSISTENT_REMAPPABLE, 11u8)]));
+        let base = ch.mock_sent().len();
+        for h in [0u8, 1] {
+            // fn5 リセット → fn3 で既定値 (status = 0) → fn4 明示書き込み。
+            ch.mock_reply(&frame(4, 11, 0x50 | SW_ID, &[]));
+            ch.mock_reply(&frame(4, 11, 0x30 | SW_ID, &[0x00, 0x53, h, 0x02, 0x00, 0x08, 0x00, 0x00]));
+            ch.mock_reply(&frame(4, 11, 0x40 | SW_ID, &[]));
+        }
+        // 最終検証の fn3 (host 0xFF): 明示既定 (status = 1) で一致する。
+        ch.mock_reply(&frame(4, 11, 0x30 | SW_ID, &[0x00, 0x53, 0x00, 0x02, 0x00, 0x08, 0x00, 0x01]));
+        let got = apply_persist_choice(&s, 0x0053, &[0, 1], 0, None).unwrap();
+        assert_eq!(got.status, 1);
+        assert!(persist_matches(0x0053, 0, &got));
+        let sent = ch.mock_sent();
+        let funcs: Vec<u8> = sent[base..].iter().map(|f| f[3]).collect();
+        assert_eq!(
+            funcs,
+            vec![
+                0x50 | SW_ID, 0x30 | SW_ID, 0x40 | SW_ID,
+                0x50 | SW_ID, 0x30 | SW_ID, 0x40 | SW_ID,
+                0x30 | SW_ID,
+            ]
+        );
+        // fn3/fn4 の host は対象 host ごとに切り替わる。
+        assert_eq!(sent[base + 1][6], 0);
+        assert_eq!(sent[base + 2][6], 0);
+        assert_eq!(sent[base + 4][6], 1);
+        assert_eq!(sent[base + 5][6], 1);
+        assert_eq!(sent[base + 6][6], 0xFF);
+    }
+
+    #[test]
+    fn load_persist_state_repairs_mouse_default_but_not_keyboard() {
+        // マウス: 初期読みで既定状態なら fn4 明示書き込みまで行う。
+        let (s, ch) = mock_session(4);
+        *s.features.lock().unwrap() = Some(BTreeMap::from([(F_PERSISTENT_REMAPPABLE, 11u8)]));
+        ch.mock_reply(&frame(4, 11, SW_ID, &[0x00, 0x23])); // fn0 caps
+        ch.mock_reply(&frame(4, 11, 0x10 | SW_ID, &[1, 2])); // fn1 info
+        ch.mock_reply(&frame(4, 11, 0x10 | SW_ID, &[1, 2])); // fn1 (cids 内)
+        ch.mock_reply(&frame(4, 11, 0x20 | SW_ID, &[0x00, 0x53])); // fn2 cid
+        ch.mock_reply(&frame(4, 11, 0x30 | SW_ID, &[0x00, 0x53, 0x00, 0x02, 0x00, 0x08, 0x00, 0x00]));
+        ch.mock_reply(&frame(4, 11, 0x40 | SW_ID, &[])); // fn4 修復
+        ch.mock_reply(&frame(4, 11, 0x30 | SW_ID, &[0x00, 0x53, 0x00, 0x02, 0x00, 0x08, 0x00, 0x01]));
+        let ps = load_persist_state(&s, true).unwrap();
+        assert_eq!(ps.actions[&0x0053].status, 1);
+        assert!(ch.mock_sent().iter().any(|f| f[2] == 11 && f[3] == (0x40 | SW_ID)));
+
+        // キーボード (is_mouse = false): 同じ既定状態でも書かない。
+        let (s2, ch2) = mock_session(1);
+        *s2.features.lock().unwrap() = Some(BTreeMap::from([(F_PERSISTENT_REMAPPABLE, 11u8)]));
+        ch2.mock_reply(&frame(1, 11, SW_ID, &[0x00, 0x23]));
+        ch2.mock_reply(&frame(1, 11, 0x10 | SW_ID, &[1, 2]));
+        ch2.mock_reply(&frame(1, 11, 0x10 | SW_ID, &[1, 2]));
+        ch2.mock_reply(&frame(1, 11, 0x20 | SW_ID, &[0x00, 0x53]));
+        ch2.mock_reply(&frame(1, 11, 0x30 | SW_ID, &[0x00, 0x53, 0x00, 0x02, 0x00, 0x08, 0x00, 0x00]));
+        let ps2 = load_persist_state(&s2, false).unwrap();
+        assert_eq!(ps2.actions[&0x0053].status, 0);
+        assert!(!ch2.mock_sent().iter().any(|f| f[2] == 11 && f[3] == (0x40 | SW_ID)));
     }
 
     // ---------------------------------------------------------- Feature 2 テスト
