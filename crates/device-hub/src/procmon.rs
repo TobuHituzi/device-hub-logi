@@ -19,7 +19,7 @@
 
 use crate::app::Shell;
 use crate::prefs::{AppRule, PresetRef};
-use devhub_core::{Change, DeviceId};
+use devhub_core::{Change, DeviceId, SettingValue};
 use gpui_kit::prelude::*;
 
 /// 前面ウィンドウの exe 名 (小文字・拡張子つき)。
@@ -245,6 +245,29 @@ pub struct ProcDeviceWatch {
     prev_asleep: std::collections::HashMap<String, bool>,
 }
 
+/// プリセット適用の変更列に、揮発性設定 (ポインタ速度) を必ず含める。
+/// 差分計算の元になる現在状態は起床・再接続直後だと古い値 (適用済みの
+/// 3.0) のままのことがあり、差分なしと誤認して書き戻しが消えるため。
+/// ポインタ速度は揮発性 (フラッシュに書かない) なので、同じ値の
+/// 書き込みを繰り返しても害はない。
+fn ensure_volatile_preset_changes(
+    mut changes: Vec<Change>,
+    pointer_speed: Option<SettingValue>,
+) -> Vec<Change> {
+    if let Some(v) = pointer_speed {
+        if !changes
+            .iter()
+            .any(|c| matches!(c, Change::Setting { id, .. } if id == "pointer_speed"))
+        {
+            changes.push(Change::Setting {
+                id: "pointer_speed".to_string(),
+                value: v,
+            });
+        }
+    }
+    changes
+}
+
 /// デバイス一覧の変化から、自動化の適用済み状態 (`proc_applied`) を
 /// クリアして再適用すべきかを判定し、`prev_asleep` を更新する。
 ///
@@ -451,7 +474,15 @@ impl Shell {
         // プリセットは現在選択中の構成へだけ反映する (手動適用と同じ)。
         // 永続割り当て・接続先・キー無効化は diff_changes が除外する。
         target.profile.active = cur.profile.active;
-        let changes = crate::store::diff_changes(&caps, &cur, &target);
+        // 揮発性設定は現在状態が古くても必ず書き戻す (起床・再接続直後の
+        // 差分なし誤認を防ぐ)。
+        let volatile = caps
+            .setting("pointer_speed")
+            .and_then(|_| target.settings.get("pointer_speed").cloned());
+        let changes = ensure_volatile_preset_changes(
+            crate::store::diff_changes(&caps, &cur, &target),
+            volatile,
+        );
         let n = changes.len();
         let (sent, held) = self.apply_changes(&id, changes);
         Some((sent, held, n))
@@ -898,6 +929,27 @@ mod tests {
             desired_actions(&[r], &[prof("desk")], "anything.exe"),
             vec![prof("desk")]
         );
+    }
+
+    #[test]
+    fn ensure_volatile_preset_changes_always_writes_pointer_speed() {
+        // 現在状態が古い (差分なし) でもポインタ速度は書く。
+        let out = ensure_volatile_preset_changes(vec![], Some(SettingValue::Num(3.0)));
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            &out[0],
+            Change::Setting { id, value } if id == "pointer_speed" && value.as_num() == 3.0
+        ));
+        // 既に差分に含まれていれば重複させない。
+        let existing = Change::Setting {
+            id: "pointer_speed".into(),
+            value: SettingValue::Num(3.0),
+        };
+        let out = ensure_volatile_preset_changes(vec![existing], Some(SettingValue::Num(3.0)));
+        assert_eq!(out.len(), 1);
+        // プリセットにポインタ速度が無ければ何も足さない。
+        let out = ensure_volatile_preset_changes(vec![], None);
+        assert!(out.is_empty());
     }
 
     #[test]

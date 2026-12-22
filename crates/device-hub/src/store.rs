@@ -653,6 +653,13 @@ impl Hub {
             woke = s.info.asleep && !info.asleep;
             renamed = s.info.model != info.model || s.info.name != info.name;
             s.info.asleep = info.asleep;
+            if woke {
+                // 揮発性設定 (ポインタ速度など) の復元を次の読み込みで行う
+                // (on_woke / Opened(woke) と同じ扱い。これが無いと再接続直後の
+                // 読みで既定値が保存され、希望値が失われる)。
+                s.restored = false;
+                s.wake_restore = true;
+            }
             if info.battery.is_some() {
                 s.info.battery = info.battery;
             }
@@ -867,17 +874,15 @@ impl Hub {
                                 }
                             }
                         }
-                        crate::laststate::save(&s.info.model, &st);
+                        crate::laststate::save(
+                            &s.info.model,
+                            &preserve_volatile_desired(saved.as_ref(), &st),
+                        );
                     }
-                    if s.wake_restore {
-                        s.wake_restore = false;
-                        // 復帰時の復元は、スリープで失われる項目だけに絞る。
-                        // ボタン割り当てはデバイスに永続化されていて書き
-                        // 直す必要がなく、読み違いを書き戻す事故も防げる。
-                        restore.retain(|c| {
-                            matches!(c, Change::Setting { id, .. } if id == "pointer_speed" || id == "fn_lock_pin")
-                        });
-                    }
+                    let (pending, filtered) =
+                        wake_restore_filter(s.wake_restore, s.info.asleep, restore);
+                    s.wake_restore = pending;
+                    restore = filtered;
                     if s.read_notify {
                         s.read_notify = false;
                         toast = Some((format!("{} の設定を読み込みました", s.info.name), false));
@@ -1824,6 +1829,42 @@ pub fn is_manual_only_setting(id: &str) -> bool {
         || id.starts_with("disable_")
 }
 
+/// 前回状態の保存用に、揮発性設定 (ポインタ速度) の希望値を守る。
+/// デバイスから読んだ値は再接続直後だと既定に戻っており、そのまま保存
+/// すると希望値 (3.0 等) が既定値で上書きされて復元できなくなる。
+/// 希望値の更新は適用成功時 (Msg::Applied の保存) だけが行う。
+fn preserve_volatile_desired(saved: Option<&DeviceState>, st: &DeviceState) -> DeviceState {
+    let mut out = st.clone();
+    if let Some(v) = saved.and_then(|s| s.settings.get("pointer_speed")) {
+        out.settings.insert("pointer_speed".to_string(), v.clone());
+    }
+    out
+}
+
+/// 起床復元の絞り込み。戻り値は (wake_restore を保留し続けるか, 適用する変更)。
+/// - 保留なし: そのまま。
+/// - まだ寝ている読み (部分的な読み): 保留を続け、適用しない。ここで
+///   消費すると、起きた後の読みで全項目の復元が走ってしまう。
+/// - 起きている読み: スリープで失われる項目だけに絞って消費する。
+///   ボタン割り当てはデバイスに永続化されていて書き直す必要がなく、
+///   読み違いを書き戻す事故も防げる。
+fn wake_restore_filter(
+    pending: bool,
+    asleep: bool,
+    mut restore: Vec<Change>,
+) -> (bool, Vec<Change>) {
+    if !pending {
+        return (false, restore);
+    }
+    if asleep {
+        return (true, Vec::new());
+    }
+    restore.retain(|c| {
+        matches!(c, Change::Setting { id, .. } if id == "pointer_speed" || id == "fn_lock_pin")
+    });
+    (false, restore)
+}
+
 /// 変更列から手動専用設定を取り除く (旧プロファイルの適用時など)。
 pub fn strip_manual_only(changes: Vec<Change>) -> Vec<Change> {
     changes
@@ -2379,6 +2420,54 @@ mod worker_queue_tests {
                 "選択肢にある値が差分に出ない"
             );
         }
+    }
+
+    #[test]
+    fn preserve_volatile_desired_keeps_saved_pointer_speed() {
+        let (_, _, cur) = demo_kb();
+        let mut saved = cur.clone();
+        saved
+            .settings
+            .insert("pointer_speed".into(), SettingValue::Num(3.0));
+        // 再接続直後の読みは既定値 (1.0)。保存では希望値 3.0 を守る。
+        let mut read = cur.clone();
+        read.settings
+            .insert("pointer_speed".into(), SettingValue::Num(1.0));
+        let out = preserve_volatile_desired(Some(&saved), &read);
+        assert_eq!(out.settings["pointer_speed"].as_num(), 3.0);
+        // 保存が無い初回は読み取り値をそのまま保存する。
+        let out = preserve_volatile_desired(None, &read);
+        assert_eq!(out.settings["pointer_speed"].as_num(), 1.0);
+        // 保存にポインタ速度が無い場合も読み取り値を使う。
+        let mut saved_no_speed = cur.clone();
+        saved_no_speed.settings.remove("pointer_speed");
+        let out = preserve_volatile_desired(Some(&saved_no_speed), &read);
+        assert_eq!(out.settings["pointer_speed"].as_num(), 1.0);
+    }
+
+    #[test]
+    fn wake_restore_filter_keeps_pending_while_asleep() {
+        let speed = Change::Setting {
+            id: "pointer_speed".into(),
+            value: SettingValue::Num(3.0),
+        };
+        let button = Change::Setting {
+            id: "reprog_0053".into(),
+            value: SettingValue::Choice(0x0056),
+        };
+        // 保留なし: そのまま通す。
+        let (pending, out) = wake_restore_filter(false, false, vec![speed.clone(), button.clone()]);
+        assert!(!pending);
+        assert_eq!(out.len(), 2);
+        // 寝ている間の部分的な読みでは消費せず、適用もしない。
+        let (pending, out) = wake_restore_filter(true, true, vec![speed.clone()]);
+        assert!(pending);
+        assert!(out.is_empty());
+        // 起きた後の読みで揮発性項目だけに絞って消費する。
+        let (pending, out) = wake_restore_filter(true, false, vec![speed, button]);
+        assert!(!pending);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0], Change::Setting { id, .. } if id == "pointer_speed"));
     }
 
     #[test]

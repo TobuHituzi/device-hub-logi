@@ -173,6 +173,17 @@ impl Session {
             .unwrap_or(false)
     }
 
+    /// キャッシュ済みフィーチャー表だけを見る index 引き (実機に聞かない)。
+    /// 睡眠中に開いてリスナー生成時に index が引けなかった場合でも、
+    /// 後から表が引けた時点で通知照合に使えるようにするため。
+    fn cached_feature_idx(&self, feature: u16) -> Option<u8> {
+        self.features
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&feature).copied())
+    }
+
     fn idx(&self, feature: u16) -> HubResult<u8> {
         self.feature_map()?
             .get(&feature)
@@ -1334,8 +1345,10 @@ struct WakeShared {
     info: Arc<Mutex<DeviceInfo>>,
     controls: Arc<Mutex<Vec<ReprogControl>>>,
     key_assign: Arc<Mutex<HashMap<u16, i64>>>,
-    /// 最後に読めた/適用したポインタ速度。スリープで既定に戻るため、
-    /// 起床通知の直後に開き直し・全読み直しを待たず直接書き戻す。
+    /// 希望ポインタ速度 (適用で決まった値)。スリープ・接続先切替で
+    /// デバイス側は既定に戻るため、起床通知の直後に開き直し・全読み直しを
+    /// 待たず直接書き戻す。デバイスから読んだ揮発値で上書きしてはいけない
+    /// (再接続直後の読みは既定値になっており、希望値が壊れる)。
     pointer_speed: Mutex<Option<f32>>,
     fn_pin: Arc<FnPin>,
     /// 即時復元の後に呼ぶ通知 (ストア側の非同期フルリロード用)。
@@ -1345,8 +1358,18 @@ struct WakeShared {
 }
 
 impl WakeShared {
+    /// 適用された希望値を覚える (常に上書き)。
     fn remember_pointer_speed(&self, v: f32) {
         *self.pointer_speed.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
+    }
+
+    /// 読み取り値で希望値を初期化するのは未設定のときだけ。再接続直後の
+    /// 読み (既定に戻った値) で希望値を壊さないため。
+    fn remember_pointer_speed_if_unset(&self, v: f32) {
+        let mut slot = self.pointer_speed.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(v);
+        }
     }
 
     /// 起床通知 1 件分。保存済みの揮発性設定を直接書き戻し、マウスなら
@@ -1367,7 +1390,12 @@ impl WakeShared {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
         {
-            let _ = self.session.set_pointer_speed(v);
+            if self.session.set_pointer_speed(v).is_err() {
+                // 書き戻し失敗 (起床直後でまだ応答できない等) は握り潰さず、
+                // デバウンスを解いて後続の起床通知 (0x41 の後の 0x1D4B 等) で
+                // 再試行できるようにする。
+                *self.last_wake.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            }
         }
         if self.fn_pin.enabled.load(Ordering::Relaxed) {
             // Fロック固定: 固定先へ書き戻す (set_fn_swap は新鮮な
@@ -1462,7 +1490,7 @@ struct ListenerCfg {
 fn divert_listener(
     dev: hidapi::HidDevice,
     slot: u8,
-    cfg: ListenerCfg,
+    mut cfg: ListenerCfg,
     events: Arc<Mutex<VecDeque<DivertEvent>>>,
     wake: Arc<WakeShared>,
     stop: Arc<AtomicBool>,
@@ -1478,6 +1506,11 @@ fn divert_listener(
             continue;
         }
         let f = &buf[..n];
+        // 睡眠中に開いて status index が引けていなかった場合、後から
+        // キャッシュされたフィーチャー表で補う (0x1D4B を取りこぼさない)。
+        if cfg.status_idx.is_none() && f[0] == 0x11 && f[3] == 0x00 {
+            cfg.status_idx = wake.session.cached_feature_idx(F_WIRELESS_DEVICE_STATUS);
+        }
         if is_wake_frame(f, slot, cfg.status_idx) {
             wake.handle_wake();
             continue;
@@ -2131,9 +2164,10 @@ impl DeviceDriver for HidppDriver {
             );
         }
         if let Ok(v) = self.session.pointer_speed() {
-            // 起床通知の即時書き戻し用に覚えておく (読めなかったときは
-            // 前の値を保つ — 睡眠中の部分的な読みで消さない)。
-            self.wake.remember_pointer_speed(v);
+            // 希望値が未設定のときだけ読み取り値で初期化する。再接続直後の
+            // 読みは既定に戻った値なので、希望値を上書きしてはいけない
+            // (希望値は適用時にだけ更新される)。
+            self.wake.remember_pointer_speed_if_unset(v);
             settings.insert("pointer_speed".to_string(), SettingValue::Num(v));
         }
         if let Some(sup) = self.disable_keys_supported {
@@ -3000,6 +3034,79 @@ mod tests {
         // 保存値が無ければ書き込みはせず、後段リロードの通知だけ出す。
         assert_eq!(ch.mock_sent().len(), base);
         assert_eq!(*woke_count.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn pointer_speed_desired_not_overwritten_by_read_value() {
+        let (s, _ch) = mock_session(4);
+        let wake = WakeShared {
+            session: Arc::new(s),
+            info: Arc::new(Mutex::new(test_device_info(DeviceKind::Mouse))),
+            controls: Arc::new(Mutex::new(Vec::new())),
+            key_assign: Arc::new(Mutex::new(HashMap::new())),
+            pointer_speed: Mutex::new(None),
+            fn_pin: Arc::new(FnPin {
+                enabled: AtomicBool::new(false),
+                target: AtomicBool::new(false),
+            }),
+            on_woke: None,
+            last_wake: Mutex::new(None),
+        };
+        // 未設定なら読み取り値で初期化する。
+        wake.remember_pointer_speed_if_unset(1.0);
+        assert_eq!(*wake.pointer_speed.lock().unwrap(), Some(1.0));
+        // 適用で希望値が決まった後は、再接続直後の読み (既定値) で壊れない。
+        wake.remember_pointer_speed(3.0);
+        wake.remember_pointer_speed_if_unset(1.0);
+        assert_eq!(*wake.pointer_speed.lock().unwrap(), Some(3.0));
+    }
+
+    #[test]
+    fn wake_pointer_speed_write_failure_allows_retry_on_next_notification() {
+        let (s, ch) = mock_session(4);
+        *s.features.lock().unwrap() = Some(BTreeMap::from([(F_POINTER_SPEED, 13u8)]));
+        let wake = WakeShared {
+            session: Arc::new(s),
+            info: Arc::new(Mutex::new(test_device_info(DeviceKind::Keyboard))),
+            controls: Arc::new(Mutex::new(Vec::new())),
+            key_assign: Arc::new(Mutex::new(HashMap::new())),
+            pointer_speed: Mutex::new(Some(3.0)),
+            fn_pin: Arc::new(FnPin {
+                enabled: AtomicBool::new(false),
+                target: AtomicBool::new(false),
+            }),
+            on_woke: None,
+            last_wake: Mutex::new(None),
+        };
+        let base = ch.mock_sent().len();
+        // 1 回目の起床通知: 書き込みがエラーになる。
+        ch.mock_reply(&[0x11, 4, 0xFF, 13, 0x10 | SW_ID, 2]);
+        wake.handle_wake();
+        assert_eq!(ch.mock_sent().len(), base + 1);
+        // デバウンス内でも、失敗していれば次の通知で再試行する。
+        ch.mock_reply(&frame(4, 13, 0x10 | SW_ID, &[]));
+        wake.handle_wake();
+        let sent = ch.mock_sent();
+        assert_eq!(sent.len(), base + 2);
+        // 3.0 倍 = 0x0300。
+        assert_eq!(
+            &sent[base + 1][..6],
+            &[0x11, 4, 13, 0x10 | SW_ID, 0x03, 0x00]
+        );
+        // 成功した後は通常どおりデバウンスで二重発火を寄せる。
+        wake.handle_wake();
+        assert_eq!(ch.mock_sent().len(), base + 2);
+    }
+
+    #[test]
+    fn cached_feature_idx_only_uses_cached_map() {
+        let (s, _ch) = mock_session(4);
+        // 表が引けていない間は None (実機には聞かない)。
+        assert_eq!(s.cached_feature_idx(F_WIRELESS_DEVICE_STATUS), None);
+        *s.features.lock().unwrap() =
+            Some(BTreeMap::from([(F_WIRELESS_DEVICE_STATUS, 4u8)]));
+        assert_eq!(s.cached_feature_idx(F_WIRELESS_DEVICE_STATUS), Some(4));
+        assert_eq!(s.cached_feature_idx(F_POINTER_SPEED), None);
     }
 
     #[test]
