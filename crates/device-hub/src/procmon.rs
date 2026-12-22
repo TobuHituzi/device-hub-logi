@@ -298,6 +298,42 @@ pub fn should_reapply_automation(
     reapply
 }
 
+/// 自動化再適用の 60 秒ゲート判定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReapplyDecision {
+    /// 再適用の要求なし。
+    None,
+    /// 今すぐ再適用してよい。
+    Apply,
+    /// 60 秒経過まで保留する。
+    Defer,
+}
+
+/// 自動化の再適用要求を 60 秒に 1 回へ制限する純関数。
+///
+/// `requested` はこの tick で新たに来た要求 (デバイスの休眠復帰・再接続・
+/// PC 復帰の強制要求)、`pending` は前回 60 秒以内で保留した要求。
+/// 保留中は要求が無い tick でも期限が来れば実行する。
+fn should_run_reapply(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    requested: bool,
+    pending: bool,
+) -> ReapplyDecision {
+    if !requested && !pending {
+        return ReapplyDecision::None;
+    }
+    let due = match last {
+        Some(at) => now.duration_since(at) >= std::time::Duration::from_secs(60),
+        None => true,
+    };
+    if due {
+        ReapplyDecision::Apply
+    } else {
+        ReapplyDecision::Defer
+    }
+}
+
 /// Easy-Switch 連動の消失推測の監視状態。
 ///
 /// MX Ergo のような機種は Easy-Switch ボタンが 0x1B04 のコントロールに無く、
@@ -724,13 +760,33 @@ impl Shell {
                 cx.notify();
             }
             self.proc_fg = None;
+            self.proc_force_reapply = false;
+            self.proc_reapply_pending = false;
             return;
         }
-        if device_reapply {
-            // 休眠→覚醒・再接続・ホスト切替復帰では設定が戻っている可能性がある
-            // ため、現在の前面ルールを再適用させる。
-            self.proc_applied.clear();
-            self.proc_failed = None;
+        // 休眠→覚醒・再接続・ホスト切替復帰・PC 復帰では設定が戻っている
+        // 可能性があるため、現在の前面ルールを再適用させる。但し実機が
+        // asleep を往復して 15 秒ごとに再適用されるのを防ぐため 60 秒に
+        // 1 回へ制限し、間隔内の要求は保留して期限後に実行する。
+        let now = std::time::Instant::now();
+        let forced = std::mem::take(&mut self.proc_force_reapply);
+        let decision = should_run_reapply(
+            self.proc_reapply_last,
+            now,
+            device_reapply || forced,
+            self.proc_reapply_pending,
+        );
+        match decision {
+            ReapplyDecision::Apply => {
+                self.proc_reapply_last = Some(now);
+                self.proc_reapply_pending = false;
+                self.proc_applied.clear();
+                self.proc_failed = None;
+            }
+            ReapplyDecision::Defer => {
+                self.proc_reapply_pending = true;
+            }
+            ReapplyDecision::None => {}
         }
         let fg = foreground_app().filter(|s| !s.is_empty());
         if fg != self.proc_fg {
@@ -785,6 +841,11 @@ impl Shell {
         } else {
             self.proc_failed = None;
             self.proc_applied = desired;
+            // 現在の desired を書き込んだので、保留中の再適用は不要。
+            self.proc_reapply_pending = false;
+            // 前面アプリ遷移の適用時刻も記録し、直後の再適用要求を
+            // 60 秒ゲートで抑える。
+            self.proc_reapply_last = Some(std::time::Instant::now());
         }
         if !msgs.is_empty() {
             self.toast(format!("{} — {fg}", msgs.join(" → ")), false, cx);
@@ -1030,6 +1091,45 @@ mod tests {
         // 揮発性設定が無ければ何も足さない。
         let out = ensure_volatile_preset_changes(vec![], &[]);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn reapply_gate_applies_first_defers_flap_and_fires_pending_after_60s() {
+        let t0 = std::time::Instant::now();
+        // 要求が無ければ何もしない。
+        assert_eq!(
+            should_run_reapply(None, t0, false, false),
+            ReapplyDecision::None
+        );
+        // 最初の要求は即実行。
+        assert_eq!(
+            should_run_reapply(None, t0, true, false),
+            ReapplyDecision::Apply
+        );
+        // 60 秒以内の再要求は保留。
+        assert_eq!(
+            should_run_reapply(Some(t0), t0 + std::time::Duration::from_secs(10), true, false),
+            ReapplyDecision::Defer
+        );
+        // 保留中は新しい遷移が無くても期限内は待ち、60 秒で実行する。
+        assert_eq!(
+            should_run_reapply(Some(t0), t0 + std::time::Duration::from_secs(59), false, true),
+            ReapplyDecision::Defer
+        );
+        assert_eq!(
+            should_run_reapply(Some(t0), t0 + std::time::Duration::from_secs(60), false, true),
+            ReapplyDecision::Apply
+        );
+        // 保留が無く要求も無ければ 60 秒を過ぎていても実行しない。
+        assert_eq!(
+            should_run_reapply(Some(t0), t0 + std::time::Duration::from_secs(60), false, false),
+            ReapplyDecision::None
+        );
+        // 60 秒経過後の新しい要求は即実行。
+        assert_eq!(
+            should_run_reapply(Some(t0), t0 + std::time::Duration::from_secs(60), true, false),
+            ReapplyDecision::Apply
+        );
     }
 
     #[test]

@@ -65,6 +65,22 @@ const MAX_FRAMES: usize = 16;
 /// 応答待ち (1 フレーム分)。
 const RECV_TIMEOUT_MS: i32 = 400;
 
+/// HID++ 2.0 エラーコードの意味 (未知のコードは空)。
+fn hidpp_error_meaning(code: u8) -> &'static str {
+    match code {
+        1 => "Unknown",
+        2 => "Invalid argument",
+        3 => "Out of range",
+        4 => "HW error",
+        5 => "Logitech internal",
+        6 => "Invalid feature index",
+        7 => "Invalid function ID",
+        8 => "Busy",
+        9 => "Unsupported",
+        _ => "",
+    }
+}
+
 // ------------------------------------------------------------------ セッション
 
 /// 1 デバイス (スロット) との HID++ 会話。フィーチャー表は初回に引いてキャッシュする。
@@ -88,6 +104,17 @@ impl Session {
 
     /// HID++ 要求 1 往復。返り値は応答の params 部分。
     pub fn request(&self, feature_idx: u8, function: u8, params: &[u8]) -> HubResult<Vec<u8>> {
+        self.request_ctx(feature_idx, function, params, None)
+    }
+
+    /// フィーチャー ID 付きの HID++ 要求 1 往復。エラー文に feature ID を含めるため。
+    fn request_ctx(
+        &self,
+        feature_idx: u8,
+        function: u8,
+        params: &[u8],
+        feature_id: Option<u16>,
+    ) -> HubResult<Vec<u8>> {
         // 1 往復の間は占有する。送信と受信の間に別の要求が割り込むと、
         // 互いの応答を読み捨て合って両方ともタイムアウトしてしまう
         // (Fロック固定の監視スレッドが同じセッションを共有するため)。
@@ -117,10 +144,25 @@ impl Session {
             // エラー応答 (0x8F は short 形式、0xFF は long 形式)。err は data[3]。
             if data[0] == 0x8F || data[0] == 0xFF {
                 if data.len() >= 4 && data[1] == feature_idx && data[2] == func_byte {
-                    return Err(HubError::Protocol(format!(
-                        "HID++ エラー (feature {feature_idx}, function {function}): code {}",
-                        data[3]
-                    )));
+                    let code = data[3];
+                    let msg = match feature_id {
+                        Some(fid) => {
+                            let meaning = hidpp_error_meaning(code);
+                            if meaning.is_empty() {
+                                format!(
+                                    "HID++ エラー (feature 0x{fid:04X} index {feature_idx}, function {function}): code {code}"
+                                )
+                            } else {
+                                format!(
+                                    "HID++ エラー (feature 0x{fid:04X} index {feature_idx}, function {function}): code {code} ({meaning})"
+                                )
+                            }
+                        }
+                        None => format!(
+                            "HID++ エラー (feature {feature_idx}, function {function}): code {code}"
+                        ),
+                    };
+                    return Err(HubError::Protocol(msg));
                 }
                 continue;
             }
@@ -132,38 +174,110 @@ impl Session {
         Err(HubError::Disconnected)
     }
 
-    /// フィーチャー ID → インデックス表。初回だけ実機に聞く。
-    pub fn feature_map(&self) -> HubResult<BTreeMap<u16, u8>> {
-        if let Some(m) = self
-            .features
+    fn cached_feature_map(&self) -> Option<BTreeMap<u16, u8>> {
+        self.features
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
-        {
+    }
+
+    fn invalidate_feature_map(&self) {
+        *self.features.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// フィーチャー ID → インデックス表。初回だけ実機に聞く。
+    /// 列挙は全件成功＋ROOT 照合が通ったときだけキャッシュする。
+    pub fn feature_map(&self) -> HubResult<BTreeMap<u16, u8>> {
+        if let Some(m) = self.cached_feature_map() {
             return Ok(m);
         }
-        // ROOT (index 0 固定) の getFeature で FEATURE_SET のインデックスを得る。
-        let r = self.request(0, 0, &F_FEATURE_SET.to_be_bytes())?;
-        let fs_idx = *r.first().ok_or_else(|| HubError::Protocol("FEATURE_SET 応答が空".into()))?;
-        if fs_idx == 0 {
-            return Err(HubError::Protocol("FEATURE_SET が無い (HID++ 2.0 非対応?)".into()));
-        }
-        let count = self.request(fs_idx, 0, &[])?.first().copied().unwrap_or(0);
-        let mut map = BTreeMap::new();
-        map.insert(F_ROOT, 0);
-        map.insert(F_FEATURE_SET, fs_idx);
-        for i in 0..count.min(64) {
-            let Ok(r) = self.request(fs_idx, 1, &[i]) else {
-                continue;
-            };
-            if r.len() >= 2 {
-                let id = u16::from_be_bytes([r[0], r[1]]);
-                if id != 0 {
-                    map.insert(id, i);
+        let mut last_err = HubError::Protocol("フィーチャーマップを取得できない".into());
+        for _ in 0..3 {
+            // ROOT (index 0 固定) の getFeature で FEATURE_SET のインデックスを得る。
+            // 先頭の要求が Disconnected = スリープ中/不在なので即返す
+            // (寝ている間の has() でタイムアウトを 3 倍にしない)。
+            let root = match self.request(0, 0, &F_FEATURE_SET.to_be_bytes()) {
+                Ok(r) => r,
+                Err(HubError::Disconnected) => return Err(HubError::Disconnected),
+                Err(e) => {
+                    last_err = e;
+                    continue;
                 }
+            };
+            match self.enumerate_feature_map(root) {
+                Ok(map) => {
+                    *self.features.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(map.clone());
+                    return Ok(map);
+                }
+                Err(e) => last_err = e,
             }
         }
-        *self.features.lock().unwrap_or_else(|p| p.into_inner()) = Some(map.clone());
+        Err(last_err)
+    }
+
+    /// feature_map の 1 試行ぶん: 列挙 (全件必須) → 件数/必須項目の検査 →
+    /// 全件を ROOT getFeature で照合。途中で失敗したら途中結果を捨てる。
+    fn enumerate_feature_map(&self, root: Vec<u8>) -> HubResult<BTreeMap<u16, u8>> {
+        let fs_idx = *root
+            .first()
+            .ok_or_else(|| HubError::Protocol("FEATURE_SET 応答が空".into()))?;
+        if fs_idx == 0 {
+            return Err(HubError::Protocol(
+                "FEATURE_SET が無い (HID++ 2.0 非対応?)".into(),
+            ));
+        }
+        let count = self
+            .request(fs_idx, 0, &[])?
+            .first()
+            .copied()
+            .ok_or_else(|| HubError::Protocol("FEATURE_SET 件数応答が空".into()))?;
+        if !(1..=64).contains(&count) {
+            return Err(HubError::Protocol(format!(
+                "FEATURE_SET 件数が不正: {count}"
+            )));
+        }
+        let mut map = BTreeMap::new();
+        for i in 0..count {
+            let r = self.request(fs_idx, 1, &[i])?;
+            if r.len() < 2 {
+                return Err(HubError::Protocol(format!(
+                    "getFeatureID({i}) 応答が短い: {}B",
+                    r.len()
+                )));
+            }
+            let id = u16::from_be_bytes([r[0], r[1]]);
+            if i > 0 && id == 0 {
+                return Err(HubError::Protocol(format!("getFeatureID({i}) が 0")));
+            }
+            if map.insert(id, i).is_some() {
+                return Err(HubError::Protocol(format!(
+                    "getFeatureID({i}) が重複: 0x{id:04X}"
+                )));
+            }
+        }
+        if map.len() != count as usize {
+            return Err(HubError::Protocol(format!(
+                "フィーチャーマップ件数不一致: {} != {count}",
+                map.len()
+            )));
+        }
+        if map.get(&F_ROOT) != Some(&0) || map.get(&F_FEATURE_SET) != Some(&fs_idx) {
+            return Err(HubError::Protocol(
+                "FEATURE_SET/ROOT のインデックスが不正".into(),
+            ));
+        }
+        // 全件を ROOT getFeature で照合してからキャッシュする (遅延応答で
+        // ずれた表をそのまま使い続けない)。
+        for (&id, &idx) in &map {
+            let r = self.request(0, 0, &id.to_be_bytes())?;
+            if r.first().copied() != Some(idx) {
+                return Err(HubError::Protocol(format!(
+                    "feature 0x{id:04X} のインデックス検証失敗: expected {idx}, got {:?}",
+                    r.first().copied()
+                )));
+            }
+        }
         Ok(map)
     }
 
@@ -194,7 +308,28 @@ impl Session {
     /// フィーチャー ID 指定の要求。
     pub fn call(&self, feature: u16, function: u8, params: &[u8]) -> HubResult<Vec<u8>> {
         let idx = self.idx(feature)?;
-        self.request(idx, function, params)
+        match self.request_ctx(idx, function, params, Some(feature)) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                if matches!(e, HubError::Protocol(_)) {
+                    self.verify_or_invalidate_feature(feature, idx);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// HID++ エラー応答後の自己修復。ROOT getFeature でキャッシュした
+    /// インデックスを確かめ、ずれている (0/別インデックス/照合失敗) ときだけ
+    /// 表を無効化する。正当な引数・機能エラーでは列挙し直さない。
+    fn verify_or_invalidate_feature(&self, feature: u16, cached_idx: u8) {
+        let confirmed = matches!(
+            self.request(0, 0, &feature.to_be_bytes()),
+            Ok(r) if r.first().copied() == Some(cached_idx)
+        );
+        if !confirmed {
+            self.invalidate_feature_map();
+        }
     }
 
     /// 応答を待たない送信 (Easy-Switch 切替のようにデバイスが離脱する要求用)。
@@ -215,12 +350,18 @@ impl Session {
         let idx = self.idx(feature)?;
         let mut attempt = 0;
         loop {
-            match self.request(idx, function, params) {
+            match self.request_ctx(idx, function, params, Some(feature)) {
                 Err(HubError::Disconnected) if attempt < 2 => {
                     attempt += 1;
                     std::thread::sleep(std::time::Duration::from_millis(60));
                 }
-                other => return other,
+                Err(e) => {
+                    if matches!(e, HubError::Protocol(_)) {
+                        self.verify_or_invalidate_feature(feature, idx);
+                    }
+                    return Err(e);
+                }
+                Ok(r) => return Ok(r),
             }
         }
     }
@@ -2555,8 +2696,40 @@ mod tests {
         f
     }
 
+    /// 全件の ROOT getFeature 照合応答を id 昇順 (BTreeMap 順) で積む。
+    fn queue_root_verify(ch: &Channel, slot: u8, features: &[(u16, u8)]) {
+        let map: BTreeMap<u16, u8> = features.iter().copied().collect();
+        for idx in map.values() {
+            ch.mock_reply(&frame(slot, 0, SW_ID, &[*idx]));
+        }
+    }
+
+    /// 0x1B04 が index 5 にある表の列挙応答を積む (照合込み)。
+    fn queue_reprog_feature_map(ch: &Channel, slot: u8) {
+        ch.mock_reply(&frame(slot, 0, SW_ID, &[1, 0]));
+        ch.mock_reply(&frame(slot, 1, SW_ID, &[6]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x00, 0x00, 0]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x00, 0x01, 0]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x10, 0x00, 0]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x40, 0xA3, 0]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x00, 0x03, 0]));
+        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x1B, 0x04, 0]));
+        queue_root_verify(
+            ch,
+            slot,
+            &[
+                (F_ROOT, 0),
+                (F_FEATURE_SET, 1),
+                (F_BATTERY_STATUS, 2),
+                (F_K375S_FN_INVERSION, 3),
+                (F_DEVICE_FW_VERSION, 4),
+                (F_REPROG_CONTROLS_V4, 5),
+            ],
+        );
+    }
+
     /// FEATURE_SET 発見の往復を積んだモックセッション。
-    /// features: ROOT, FEATURE_SET(1), BATTERY(0x1000), FN(0x40A3)
+    /// features: ROOT, FEATURE_SET(1), BATTERY(0x1000), FN(0x40A3), FW(0x0003)
     fn mock_session(slot: u8) -> (Session, Arc<Channel>) {
         let ch = Arc::new(Channel::mock());
         // ROOT getFeature(FEATURE_SET) → index 1
@@ -2569,7 +2742,172 @@ mod tests {
         ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x10, 0x00, 0]));
         ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x40, 0xA3, 0]));
         ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x00, 0x03, 0]));
+        // 照合: map は BTreeMap (id 昇順): 0000→0, 0001→1, 0003→4, 1000→2, 40A3→3。
+        queue_root_verify(
+            &ch,
+            slot,
+            &[
+                (F_ROOT, 0),
+                (F_FEATURE_SET, 1),
+                (F_BATTERY_STATUS, 2),
+                (F_K375S_FN_INVERSION, 3),
+                (F_DEVICE_FW_VERSION, 4),
+            ],
+        );
         (Session::new(ch.clone(), slot), ch)
+    }
+
+    #[test]
+    fn feature_map_timeout_retries_and_discards_stale_reply() {
+        let slot = 2;
+        let ch = Arc::new(Channel::mock());
+        let ids = [
+            F_ROOT,
+            F_FEATURE_SET,
+            F_BATTERY_STATUS,
+            F_K375S_FN_INVERSION,
+            F_DEVICE_FW_VERSION,
+        ];
+        let reply_id = |id: u16| frame(slot, 1, 0x10 | SW_ID, &[(id >> 8) as u8, id as u8, 0]);
+        // 試行 1: i=3 でタイムアウト。
+        ch.mock_reply(&frame(slot, 0, SW_ID, &[1, 0]));
+        ch.mock_reply(&frame(slot, 1, SW_ID, &[5]));
+        for id in ids.iter().take(3) {
+            ch.mock_reply(&reply_id(*id));
+        }
+        ch.mock_reply_timeout();
+        // 試行 2: 遅れて届いた i=3 の応答が先頭に割り込む (feature 1/fn1 は
+        // ROOT getFeature の照合に合わないので読み捨てられる)。
+        ch.mock_reply(&reply_id(ids[3]));
+        ch.mock_reply(&frame(slot, 0, SW_ID, &[1, 0]));
+        ch.mock_reply(&frame(slot, 1, SW_ID, &[5]));
+        for id in &ids {
+            ch.mock_reply(&reply_id(*id));
+        }
+        queue_root_verify(
+            &ch,
+            slot,
+            &[
+                (F_ROOT, 0),
+                (F_FEATURE_SET, 1),
+                (F_BATTERY_STATUS, 2),
+                (F_K375S_FN_INVERSION, 3),
+                (F_DEVICE_FW_VERSION, 4),
+            ],
+        );
+        let s = Session::new(ch, slot);
+        let map = s.feature_map().unwrap();
+        assert_eq!(map[&F_FEATURE_SET], 1);
+        assert_eq!(map[&F_BATTERY_STATUS], 2);
+        assert_eq!(map[&F_K375S_FN_INVERSION], 3);
+        assert_eq!(map[&F_DEVICE_FW_VERSION], 4);
+        assert_eq!(map.len(), 5);
+    }
+
+    #[test]
+    fn feature_map_verification_detects_shifted_map_and_retries() {
+        let slot = 1;
+        let ch = Arc::new(Channel::mock());
+        let reply_id = |id: u16| frame(slot, 1, 0x10 | SW_ID, &[(id >> 8) as u8, id as u8, 0]);
+        // 試行 1: 列挙応答が 1 つずれて返る (index 2 と 3 の id が入れ替わる)。
+        // 一見妥当な表 (件数・ROOT・FEATURE_SET は正しい) になるが、ROOT 照合で
+        // index 2 の 0x1000 が実際は 3 だと分かり失敗する。
+        ch.mock_reply(&frame(slot, 0, SW_ID, &[1, 0]));
+        ch.mock_reply(&frame(slot, 1, SW_ID, &[4]));
+        ch.mock_reply(&reply_id(F_ROOT));
+        ch.mock_reply(&reply_id(F_FEATURE_SET));
+        ch.mock_reply(&reply_id(F_BATTERY_STATUS)); // index 2 に 0x1000
+        ch.mock_reply(&reply_id(F_POINTER_SPEED)); // index 3 に 0x2205
+        // 照合は id 昇順: 0000→0, 0001→1, 1000→実際は 3 (期待 2 で不一致)。
+        ch.mock_reply(&frame(slot, 0, SW_ID, &[0]));
+        ch.mock_reply(&frame(slot, 0, SW_ID, &[1]));
+        ch.mock_reply(&frame(slot, 0, SW_ID, &[3]));
+        // 試行 2: 正しい列挙と照合。
+        ch.mock_reply(&frame(slot, 0, SW_ID, &[1, 0]));
+        ch.mock_reply(&frame(slot, 1, SW_ID, &[4]));
+        ch.mock_reply(&reply_id(F_ROOT));
+        ch.mock_reply(&reply_id(F_FEATURE_SET));
+        ch.mock_reply(&reply_id(F_POINTER_SPEED)); // 実際は index 2
+        ch.mock_reply(&reply_id(F_BATTERY_STATUS)); // 実際は index 3
+        queue_root_verify(
+            &ch,
+            slot,
+            &[
+                (F_ROOT, 0),
+                (F_FEATURE_SET, 1),
+                (F_BATTERY_STATUS, 3),
+                (F_POINTER_SPEED, 2),
+            ],
+        );
+        let s = Session::new(ch, slot);
+        let map = s.feature_map().unwrap();
+        assert_eq!(map[&F_POINTER_SPEED], 2);
+        assert_eq!(map[&F_BATTERY_STATUS], 3);
+        assert_eq!(map.len(), 4);
+    }
+
+    #[test]
+    fn feature_map_first_root_disconnect_does_not_retry() {
+        let slot = 1;
+        let ch = Arc::new(Channel::mock());
+        ch.mock_reply_timeout();
+        let s = Session::new(ch.clone(), slot);
+        let e = s.feature_map().unwrap_err();
+        assert!(matches!(e, HubError::Disconnected), "{e:?}");
+        assert_eq!(ch.mock_sent().len(), 1);
+    }
+
+    #[test]
+    fn protocol_error_includes_feature_id_and_verifies_cache() {
+        let (s, ch) = mock_session(1);
+        s.feature_map().unwrap();
+        assert_eq!(s.cached_feature_idx(F_BATTERY_STATUS), Some(2));
+        // ROOT が同じ index を返す = 正当な引数/機能エラーなのでキャッシュ維持。
+        ch.mock_reply(&[0x11, 1, 0xFF, 2, SW_ID, 2]);
+        ch.mock_reply(&frame(1, 0, SW_ID, &[2]));
+        let e = s.call(F_BATTERY_STATUS, 0, &[]).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("feature 0x1000 index 2, function 0"),
+            "{msg}"
+        );
+        assert!(msg.contains("code 2 (Invalid argument)"), "{msg}");
+        assert_eq!(s.cached_feature_idx(F_BATTERY_STATUS), Some(2));
+
+        // ROOT が別の index を返す = 表がずれているので無効化。
+        ch.mock_reply(&[0x11, 1, 0xFF, 2, SW_ID, 6]);
+        ch.mock_reply(&frame(1, 0, SW_ID, &[7]));
+        let e = s.call(F_BATTERY_STATUS, 0, &[]).unwrap_err();
+        assert!(e.to_string().contains("code 6 (Invalid feature index)"));
+        assert_eq!(s.cached_feature_idx(F_BATTERY_STATUS), None);
+
+        // 照合要求自体が失敗しても無効化する。
+        let (s3, ch3) = mock_session(1);
+        s3.feature_map().unwrap();
+        ch3.mock_reply(&[0x11, 1, 0xFF, 2, SW_ID, 2]);
+        ch3.mock_reply_timeout();
+        let e3 = s3.call(F_BATTERY_STATUS, 0, &[]).unwrap_err();
+        assert!(e3.to_string().contains("code 2 (Invalid argument)"));
+        assert_eq!(s3.cached_feature_idx(F_BATTERY_STATUS), None);
+
+        // ROOT が 0 (未対応) を返した場合も無効化。
+        let (s4, ch4) = mock_session(1);
+        s4.feature_map().unwrap();
+        ch4.mock_reply(&[0x11, 1, 0xFF, 2, SW_ID, 2]);
+        ch4.mock_reply(&frame(1, 0, SW_ID, &[0]));
+        let _ = s4.call(F_BATTERY_STATUS, 0, &[]).unwrap_err();
+        assert_eq!(s4.cached_feature_idx(F_BATTERY_STATUS), None);
+
+        // 未知コードは括弧を付けない。
+        let ch2 = Arc::new(Channel::mock());
+        ch2.mock_reply(&[0x11, 1, 0xFF, 2, SW_ID, 99]);
+        let s2 = Session::new(ch2, 1);
+        let e2 = s2
+            .request_ctx(2, 0, &[], Some(F_BATTERY_STATUS))
+            .unwrap_err();
+        let msg2 = e2.to_string();
+        assert!(msg2.contains("code 99"), "{msg2}");
+        assert!(!msg2.contains("code 99 ("), "{msg2}");
     }
 
     #[test]
@@ -2626,14 +2964,7 @@ mod tests {
     /// 0x1B04 が index 5 にあるモックセッション (フィーチャー表は構築済み)。
     fn mock_session_reprog(slot: u8) -> (Session, Arc<Channel>) {
         let ch = Arc::new(Channel::mock());
-        ch.mock_reply(&frame(slot, 0, SW_ID, &[1, 0]));
-        ch.mock_reply(&frame(slot, 1, SW_ID, &[6]));
-        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x00, 0x00, 0]));
-        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x00, 0x01, 0]));
-        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x10, 0x00, 0]));
-        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x40, 0xA3, 0]));
-        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x00, 0x03, 0]));
-        ch.mock_reply(&frame(slot, 1, 0x10 | SW_ID, &[0x1B, 0x04, 0]));
+        queue_reprog_feature_map(&ch, slot);
         let s = Session::new(ch.clone(), slot);
         s.feature_map().unwrap();
         (s, ch)
@@ -2885,6 +3216,8 @@ mod tests {
         // 読み戻しは bit0 と tid のみ確認 (persist=0x04 が残っていても成功)。
         ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x05, 0x00, 0x53]));
         ch.mock_reply(&[0x11, 1, 0xFF, 5, 0x30 | SW_ID, 2]);
+        // HID++ エラー後の ROOT 照合で index 5 が正しいと確認 → 表は維持。
+        ch.mock_reply(&frame(1, 0, SW_ID, &[5]));
         ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
         ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x04, 0x00, 0x53]));
         s.set_control_task_and_divert(0x0053, 0x0053, false).unwrap();
@@ -2894,7 +3227,7 @@ mod tests {
             &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0x53, 0x2A, 0x00, 0x53]
         );
         assert_eq!(
-            &sent[base + 2][..9],
+            &sent[base + 3][..9],
             &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0x53, 0x06, 0x00, 0x53]
         );
     }
@@ -3149,21 +3482,23 @@ mod tests {
         let base = ch.mock_sent().len();
         // 1 回目の起床通知: 書き込みがエラーになる。
         ch.mock_reply(&[0x11, 4, 0xFF, 13, 0x10 | SW_ID, 2]);
+        // エラー後の ROOT 照合で index 13 が正しいと確認。
+        ch.mock_reply(&frame(4, 0, SW_ID, &[13]));
         wake.handle_wake();
-        assert_eq!(ch.mock_sent().len(), base + 1);
+        assert_eq!(ch.mock_sent().len(), base + 2);
         // デバウンス内でも、失敗していれば次の通知で再試行する。
         ch.mock_reply(&frame(4, 13, 0x10 | SW_ID, &[]));
         wake.handle_wake();
         let sent = ch.mock_sent();
-        assert_eq!(sent.len(), base + 2);
+        assert_eq!(sent.len(), base + 3);
         // 3.0 倍 = 0x0300。
         assert_eq!(
-            &sent[base + 1][..6],
+            &sent[base + 2][..6],
             &[0x11, 4, 13, 0x10 | SW_ID, 0x03, 0x00]
         );
         // 成功した後は通常どおりデバウンスで二重発火を寄せる。
         wake.handle_wake();
-        assert_eq!(ch.mock_sent().len(), base + 2);
+        assert_eq!(ch.mock_sent().len(), base + 3);
     }
 
     #[test]
@@ -3673,6 +4008,8 @@ mod tests {
         let b4 = ch.mock_sent().len();
         ch.mock_reply(&frame(1, 9, SW_ID, &[3, 0, 0]));
         ch.mock_reply(&[0x11, 1, 0xFF, 10, 0x10 | SW_ID, 2]);
+        // エラー後の ROOT 照合で index 10 が正しいと確認 → 表は維持。
+        ch.mock_reply(&frame(1, 0, SW_ID, &[10]));
         assert!(s.switch_host_guarded(1).is_err());
         assert!(ch.mock_sent()[b4..].iter().all(|f| !(f[2] == 9 && f[3] == (0x10 | SW_ID))));
 

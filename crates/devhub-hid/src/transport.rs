@@ -44,6 +44,10 @@ pub struct MockIo {
     fail_send: Option<Vec<u8>>,
 }
 
+/// テスト用タイムアウトを表す番兵 (通常の応答フレームとは衝突しない)。
+#[cfg(test)]
+const MOCK_REPLY_TIMEOUT: &[u8] = b"__devhub_mock_timeout__";
+
 #[allow(dead_code)]
 impl Channel {
     pub fn open(dev: hidapi::HidDevice, in_len: usize, out_len: usize) -> Self {
@@ -71,6 +75,17 @@ impl Channel {
                 .unwrap_or_else(|p| p.into_inner())
                 .replies
                 .push_back(reply.to_vec());
+        }
+    }
+
+    /// テスト用: recv が次の読み取りでタイムアウトする番兵を積む。
+    #[cfg(test)]
+    pub fn mock_reply_timeout(&self) {
+        if let Inner::Mock(m) = &self.inner {
+            m.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .replies
+                .push_back(MOCK_REPLY_TIMEOUT.to_vec());
         }
     }
 
@@ -165,12 +180,18 @@ impl Channel {
                 Ok(buf[..n].to_vec())
             }
             #[cfg(test)]
-            Inner::Mock(m) => m
+            Inner::Mock(m) => match m
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .replies
                 .pop_front()
-                .ok_or_else(|| HubError::Protocol("mock: no reply".into())),
+            {
+                Some(r) if r.as_slice() == MOCK_REPLY_TIMEOUT => {
+                    Err(HubError::Protocol("mock: read timeout".into()))
+                }
+                Some(r) => Ok(r),
+                None => Err(HubError::Protocol("mock: no reply".into())),
+            },
         }
     }
 

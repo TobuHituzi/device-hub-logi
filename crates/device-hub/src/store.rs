@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SCAN_EVERY: Duration = Duration::from_secs(2);
 pub const BATTERY_EVERY: Duration = Duration::from_secs(60);
@@ -226,8 +226,14 @@ pub struct Session {
     /// 実測の input report レート。Raw Input で計測、UI が定期的に取得。
     /// 平均 Hz・区間レート・ピーク・間隔統計・移動量上限を含む (docs/POLLING_RATE.md)。
     pub poll: Option<rawinput::PollStats>,
-    /// 直近の定期修復の試行 (時刻, 変更列)。同じ修復の連打を防ぐ。
-    repair_last: Option<(std::time::Instant, Vec<Change>)>,
+    /// 直近の修復の試行 (時刻, 変更列)。同じ修復の連打を防ぐ。
+    repair_last: Option<(Instant, Vec<Change>)>,
+    /// 書き込み失敗が連続した回数 (修復バックオフ用。復元差分が空の健全な読みで 0 に戻す)。
+    repair_fail_streak: u32,
+    /// 直近に表示した書き込み失敗トースト (文面, 時刻)。
+    last_error_toast: Option<(String, Instant)>,
+    /// 直近に失敗後に読み込みを投げた時刻。
+    last_error_read: Option<Instant>,
     tx: Sender<Job>,
 }
 
@@ -404,6 +410,9 @@ impl Hub {
                 pending_changes: VecDeque::new(),
                 poll: None,
                 repair_last: None,
+                repair_fail_streak: 0,
+                last_error_toast: None,
+                last_error_read: None,
                 tx,
             },
         );
@@ -927,8 +936,11 @@ impl Hub {
                         // - 起動直後 (!restored): 全項目。
                         // - それ以外の読み (手動再読み込み等): ポインタ速度と
                         //   割り当てだけの修復 (定期修復の後段保険)。
-                        // caps が揮発性項目を欠く読み (睡眠中に開いた等) では
-                        // 復元を消費せず、次回の読みまで保留する。
+                        // すべての経路に repair_last のスロットルを掛ける。
+                        // スロットル中は wake_restore/restored を消費せず、
+                        // 次の読みで再試行する。caps が揮発性項目を欠く読み
+                        // (睡眠中に開いた等) では復元を消費せず、部分的な書き込み
+                        // もスロットルが許すときだけ行う。
                         let saved = crate::laststate::load(&s.info.model);
                         if !s.info.asleep {
                             if let (Some(caps), Some(saved)) = (&s.caps, &saved) {
@@ -936,41 +948,53 @@ impl Hub {
                                     let all = repair_diff(caps, &st, saved);
                                     let incomplete =
                                         volatile_restore_incomplete(caps, saved);
-                                    if s.wake_restore {
+                                    let now = Instant::now();
+                                    let wake_path = s.wake_restore;
+                                    let initial_path = !wake_path && !s.restored;
+                                    let (wake_pending, wanted): (bool, Vec<Change>) = if wake_path {
                                         let (pending, filtered) =
                                             wake_restore_filter(true, false, all);
-                                        restore = filtered;
                                         if incomplete {
                                             diag_log(&format!(
                                                 "wake restore incomplete (caps missing volatile): {}",
                                                 s.info.model
                                             ));
-                                        } else {
-                                            s.wake_restore = pending;
-                                            s.restored = true;
                                         }
-                                    } else if !s.restored {
-                                        restore = all;
-                                        if !incomplete {
-                                            s.restored = true;
-                                        }
+                                        (pending, filtered)
+                                    } else if initial_path {
+                                        (false, all)
                                     } else {
-                                        restore = all
-                                            .into_iter()
-                                            .filter(|c| {
-                                                matches!(c, Change::Setting { id, .. }
-                                                    if is_periodic_repair_setting(id))
-                                            })
-                                            .collect();
-                                        if !restore.is_empty()
-                                            && !should_attempt_repair(
-                                                s.repair_last.as_ref(),
-                                                std::time::Instant::now(),
-                                                &restore,
-                                            )
-                                        {
-                                            restore.clear();
+                                        (
+                                            false,
+                                            all.into_iter()
+                                                .filter(|c| {
+                                                    matches!(c, Change::Setting { id, .. }
+                                                        if is_periodic_repair_setting(id))
+                                                })
+                                                .collect(),
+                                        )
+                                    };
+                                    if wanted.is_empty() && !incomplete {
+                                        // 復元すべき差分が無い健全な読み。
+                                        s.repair_fail_streak = 0;
+                                    }
+                                    let throttled = !wanted.is_empty()
+                                        && !should_attempt_repair(
+                                            s.repair_last.as_ref(),
+                                            now,
+                                            &wanted,
+                                            s.repair_fail_streak,
+                                        );
+                                    if !throttled {
+                                        if !incomplete {
+                                            if wake_path {
+                                                s.wake_restore = wake_pending;
+                                                s.restored = true;
+                                            } else if initial_path {
+                                                s.restored = true;
+                                            }
                                         }
+                                        restore = wanted;
                                     }
                                     if !restore.is_empty() {
                                         diag_log(&format!(
@@ -986,10 +1010,7 @@ impl Hub {
                                                 })
                                                 .collect::<Vec<_>>()
                                         ));
-                                        s.repair_last = Some((
-                                            std::time::Instant::now(),
-                                            restore.clone(),
-                                        ));
+                                        s.repair_last = Some((now, restore.clone()));
                                     }
                                 }
                             }
@@ -1022,6 +1043,7 @@ impl Hub {
                                     cur.settings.insert(k.clone(), v.clone());
                                 }
                             }
+                            let mut diff_computed = false;
                             if let (Some(caps), Some(saved), Some(cur)) = (
                                 &s.caps,
                                 &crate::laststate::load(&s.info.model),
@@ -1035,12 +1057,18 @@ impl Hub {
                                                 && state.settings.contains_key(id))
                                     })
                                     .collect();
+                                diff_computed = true;
+                            }
+                            if diff_computed && restore.is_empty() {
+                                // 定期修復の差分が無い健全な読み。
+                                s.repair_fail_streak = 0;
                             }
                             if !restore.is_empty()
                                 && !should_attempt_repair(
                                     s.repair_last.as_ref(),
-                                    std::time::Instant::now(),
+                                    Instant::now(),
                                     &restore,
+                                    s.repair_fail_streak,
                                 )
                             {
                                 restore.clear();
@@ -1116,9 +1144,24 @@ impl Hub {
                 s.pending = s.pending.saturating_sub(1);
                 let done = s.pending_changes.pop_front();
                 if let Some(e) = err {
-                    // 実機の値へ戻す。
-                    send_read(s);
-                    return Some((format!("書き込みに失敗: {e}"), true));
+                    let now = Instant::now();
+                    diag_log(&format!(
+                        "apply failed: {} change={} err={e}",
+                        s.info.model,
+                        change_label(done.as_ref().map(|(_, c)| c)),
+                    ));
+                    s.repair_fail_streak = s.repair_fail_streak.saturating_add(1);
+                    // 実機の値へ戻す (同一セッションでは 15 秒に 1 回まで)。
+                    if should_read_after_error(s.last_error_read, now) {
+                        s.last_error_read = Some(now);
+                        send_read(s);
+                    }
+                    let toast = format!("書き込みに失敗: {e}");
+                    if should_show_error_toast(s.last_error_toast.as_ref(), now, &toast) {
+                        s.last_error_toast = Some((toast.clone(), now));
+                        return Some((toast, true));
+                    }
+                    return None;
                 }
                 // 成功した状態は前回の状態として保存しておく (起動時復元の元)。
                 // ただし揮発性設定の希望値は、今回適用した項目以外は保存済み
@@ -2148,23 +2191,122 @@ fn volatile_restore_incomplete(caps: &Capabilities, saved: &DeviceState) -> bool
         .any(|id| is_volatile_setting(id) && caps.setting(id).is_none())
 }
 
+/// 修復の最短間隔。書き込み失敗が続くほど倍に伸ばす
+/// (15/30/60/120/240/300... 秒、上限 300 秒)。
+fn repair_backoff_interval(fail_streak: u32) -> Duration {
+    let base = 15u64;
+    let secs = base
+        .checked_shl(fail_streak.min(31))
+        .unwrap_or(u64::MAX)
+        .min(300);
+    Duration::from_secs(secs)
+}
+
 /// 同じ修復を短時間に繰り返さないための判定。書き込み失敗時は
 /// 再読み込みが走り、同じ差分で無限に書き直し続けるのを防ぐ。
 fn should_attempt_repair(
-    last: Option<&(std::time::Instant, Vec<Change>)>,
-    now: std::time::Instant,
+    last: Option<&(Instant, Vec<Change>)>,
+    now: Instant,
     changes: &[Change],
+    fail_streak: u32,
 ) -> bool {
     match last {
         Some((at, prev)) if prev.as_slice() == changes => {
-            now.duration_since(*at) >= Duration::from_secs(15)
+            now.duration_since(*at) >= repair_backoff_interval(fail_streak)
         }
         _ => true,
     }
 }
 
+/// 書き込み失敗トーストの間引き (同一文面は 60 秒に 1 回)。
+fn should_show_error_toast(
+    last: Option<&(String, Instant)>,
+    now: Instant,
+    text: &str,
+) -> bool {
+    match last {
+        Some((prev, at)) if prev == text => {
+            now.duration_since(*at) >= Duration::from_secs(60)
+        }
+        _ => true,
+    }
+}
+
+/// 失敗後の再読み込みの間引き (同一セッションで 15 秒に 1 回)。
+fn should_read_after_error(last: Option<Instant>, now: Instant) -> bool {
+    match last {
+        Some(at) => now.duration_since(at) >= Duration::from_secs(15),
+        None => true,
+    }
+}
+
+/// 失敗ログ用の変更ラベル。Setting は設定 ID、それ以外は変更種別名。
+fn change_label(change: Option<&Change>) -> String {
+    match change {
+        Some(Change::Setting { id, .. }) => id.clone(),
+        Some(Change::Profile(_)) => "Profile".into(),
+        Some(Change::ProfileName { .. }) => "ProfileName".into(),
+        Some(Change::DpiStages { .. }) => "DpiStages".into(),
+        Some(Change::ActiveStage(_)) => "ActiveStage".into(),
+        Some(Change::Button { .. }) => "Button".into(),
+        Some(Change::Macro { .. }) => "Macro".into(),
+        Some(Change::Lighting { .. }) => "Lighting".into(),
+        Some(Change::KeyMap { .. }) => "KeyMap".into(),
+        Some(Change::KeyMapReset { .. }) => "KeyMapReset".into(),
+        Some(Change::KeyPerf { .. }) => "KeyPerf".into(),
+        Some(Change::Advanced { .. }) => "Advanced".into(),
+        Some(Change::Peq { .. }) => "Peq".into(),
+        Some(Change::PeqAll { .. }) => "PeqAll".into(),
+        Some(Change::Adaptive(_)) => "Adaptive".into(),
+        None => "unknown".into(),
+    }
+}
+
+/// 同じ診断ログの重複を 60 秒窓で抑える状態。
+#[derive(Default)]
+struct DiagDedup {
+    entries: std::collections::HashMap<String, DiagEntry>,
+}
+
+struct DiagEntry {
+    last_at: Instant,
+    suppressed: u64,
+}
+
+impl DiagDedup {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 書き出すなら Some(直前に抑えた件数)、抑えるなら None。
+    fn record(&mut self, msg: &str, now: Instant) -> Option<u64> {
+        if let Some(e) = self.entries.get_mut(msg) {
+            if now.duration_since(e.last_at) < Duration::from_secs(60) {
+                e.suppressed += 1;
+                return None;
+            }
+            let suppressed = e.suppressed;
+            e.suppressed = 0;
+            e.last_at = now;
+            return Some(suppressed);
+        }
+        self.entries.insert(
+            msg.to_string(),
+            DiagEntry {
+                last_at: now,
+                suppressed: 0,
+            },
+        );
+        Some(0)
+    }
+}
+
+static DIAG_DEDUP: std::sync::LazyLock<std::sync::Mutex<DiagDedup>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(DiagDedup::new()));
+
 /// 診断ログ (`%APPDATA%\DeviceHub\diagnostics.log`)。起床・復元・修復・
 /// 自動化の空振りなど、実機でしか起きない経路の切り分け用。
+/// 60 秒以内の同一文面は件数だけ数え、次に書き出すとき件数を添える。
 /// 1MB を超えたら切り捨てて書き直す。
 pub fn diag_log(msg: &str) {
     let Some(base) = std::env::var_os("APPDATA")
@@ -2178,11 +2320,25 @@ pub fn diag_log(msg: &str) {
         return;
     }
     let path = dir.join("diagnostics.log");
+    let suppressed = {
+        let mut dedup = DIAG_DEDUP
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        dedup.record(msg, Instant::now())
+    };
+    let Some(suppressed) = suppressed else {
+        return;
+    };
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let line = format!("[{secs}] {msg}\n");
+    let suffix = if suppressed > 0 {
+        format!(" (suppressed {suppressed} similar)")
+    } else {
+        String::new()
+    };
+    let line = format!("[{secs}] {msg}{suffix}\n");
     use std::io::Write;
     let oversized = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000);
     let mut f = if oversized {
@@ -3172,25 +3328,146 @@ mod worker_queue_tests {
             id: "pointer_speed".into(),
             value: SettingValue::Num(3.0),
         }];
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let last = (t0, changes.clone());
         assert!(!should_attempt_repair(
             Some(&last),
             t0 + Duration::from_secs(5),
-            &changes
+            &changes,
+            0
         ));
         assert!(should_attempt_repair(
             Some(&last),
             t0 + Duration::from_secs(16),
-            &changes
+            &changes,
+            0
         ));
         // 別の変更列はすぐ試せる。
         let other = vec![Change::Setting {
             id: "reprog_0053".into(),
             value: SettingValue::Choice(0x800d),
         }];
-        assert!(should_attempt_repair(Some(&last), t0, &other));
-        assert!(should_attempt_repair(None, t0, &changes));
+        assert!(should_attempt_repair(Some(&last), t0, &other, 3));
+        assert!(should_attempt_repair(None, t0, &changes, 3));
+    }
+
+    #[test]
+    fn repair_throttle_backs_off_with_failure_streak() {
+        let secs: Vec<u64> = (0..=7)
+            .map(|n| repair_backoff_interval(n).as_secs())
+            .collect();
+        assert_eq!(secs, vec![15, 30, 60, 120, 240, 300, 300, 300]);
+        let changes = vec![Change::Setting {
+            id: "pointer_speed".into(),
+            value: SettingValue::Num(3.0),
+        }];
+        let t0 = Instant::now();
+        let last = (t0, changes.clone());
+        assert!(!should_attempt_repair(
+            Some(&last),
+            t0 + Duration::from_secs(20),
+            &changes,
+            1
+        ));
+        assert!(should_attempt_repair(
+            Some(&last),
+            t0 + Duration::from_secs(30),
+            &changes,
+            1
+        ));
+        assert!(!should_attempt_repair(
+            Some(&last),
+            t0 + Duration::from_secs(100),
+            &changes,
+            3
+        ));
+        assert!(should_attempt_repair(
+            Some(&last),
+            t0 + Duration::from_secs(120),
+            &changes,
+            3
+        ));
+    }
+
+    #[test]
+    fn error_toast_and_error_read_are_throttled_per_session() {
+        let text = "書き込みに失敗: 応答エラー";
+        let t0 = Instant::now();
+        assert!(should_show_error_toast(None, t0, text));
+        let last = (text.to_string(), t0);
+        assert!(!should_show_error_toast(
+            Some(&last),
+            t0 + Duration::from_secs(59),
+            text
+        ));
+        assert!(should_show_error_toast(
+            Some(&last),
+            t0 + Duration::from_secs(60),
+            text
+        ));
+        // 別のエラー文面はすぐ出せる。
+        assert!(should_show_error_toast(
+            Some(&last),
+            t0 + Duration::from_secs(1),
+            "書き込みに失敗: 別のエラー"
+        ));
+        assert!(should_read_after_error(None, t0));
+        assert!(!should_read_after_error(
+            Some(t0),
+            t0 + Duration::from_secs(14)
+        ));
+        assert!(should_read_after_error(
+            Some(t0),
+            t0 + Duration::from_secs(15)
+        ));
+    }
+
+    #[test]
+    fn apply_failure_label_uses_setting_id_or_change_kind() {
+        assert_eq!(
+            change_label(Some(&Change::Setting {
+                id: "pointer_speed".into(),
+                value: SettingValue::Num(2.0),
+            })),
+            "pointer_speed"
+        );
+        assert_eq!(change_label(Some(&Change::Profile(1))), "Profile");
+        assert_eq!(change_label(Some(&Change::KeyMapReset { layer: 0 })), "KeyMapReset");
+        assert_eq!(change_label(None), "unknown");
+    }
+
+    #[test]
+    fn diag_dedup_suppresses_same_message_within_60s_and_reports_count() {
+        let t0 = Instant::now();
+        let mut d = DiagDedup::new();
+        assert_eq!(d.record("restore x", t0), Some(0));
+        for i in 1..=3 {
+            assert_eq!(d.record("restore x", t0 + Duration::from_secs(i)), None);
+        }
+        assert_eq!(
+            d.record("restore x", t0 + Duration::from_secs(60)),
+            Some(3)
+        );
+        // 窓が過ぎた直後は件数 0 で書き出す。
+        assert_eq!(
+            d.record("restore x", t0 + Duration::from_secs(121)),
+            Some(0)
+        );
+        // 別メッセージは即書き出し、前の抑止件数は持ち越さない。
+        assert_eq!(
+            d.record("other", t0 + Duration::from_secs(122)),
+            Some(0)
+        );
+        // 同じ文面の重複は別メッセージを挟んでも 60 秒窓で抑える。
+        let t1 = t0 + Duration::from_secs(200);
+        assert_eq!(d.record("mix", t1), Some(0));
+        assert_eq!(d.record("other", t1 + Duration::from_secs(1)), Some(0));
+        assert_eq!(d.record("mix", t1 + Duration::from_secs(2)), None);
+        assert_eq!(d.record("mix", t1 + Duration::from_secs(3)), None);
+        assert_eq!(
+            d.record("mix", t1 + Duration::from_secs(60)),
+            Some(2)
+        );
     }
 
     #[test]

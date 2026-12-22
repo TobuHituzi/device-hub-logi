@@ -384,6 +384,12 @@ pub struct Shell {
     pub proc_applied: Vec<crate::procmon::AutoAction>,
     /// 未検出で失敗した自動化アクション列と時刻 (再試行の間引き用)。
     pub proc_failed: Option<(Vec<crate::procmon::AutoAction>, std::time::Instant)>,
+    /// 直近に自動化を再適用した時刻 (デバイス復帰の再適用を 60 秒に 1 回へ制限)。
+    pub proc_reapply_last: Option<std::time::Instant>,
+    /// 60 秒ゲートで保留した再適用要求。
+    pub proc_reapply_pending: bool,
+    /// PC 復帰時などに proc_tick へ渡す強制再適用要求 (ゲートで間引く)。
+    pub proc_force_reapply: bool,
     /// デバイスが受理可能になるまで保留したプリセット適用。
     pub proc_pending_presets: Vec<crate::prefs::PresetRef>,
     /// Easy-Switch 連動の消失推測の監視状態 (procmon)。
@@ -567,8 +573,9 @@ impl Shell {
                                 // 復帰時点で既に起きていると遷移検知が
                                 // 空振りするため、強制復元と自動化再適用を行う。
                                 this.hub.resume_repair();
-                                this.proc_applied.clear();
-                                this.proc_failed = None;
+                                // 自動化の再適用は proc_tick の 60 秒ゲートを
+                                // 通す (0/1/3 秒で 3 回適用しない)。
+                                this.proc_force_reapply = true;
                                 this.hub.poll_wake();
                             })
                             .is_ok();
@@ -775,6 +782,9 @@ impl Shell {
             rec_profile: None,
             proc_applied: vec![],
             proc_failed: None,
+            proc_reapply_last: None,
+            proc_reapply_pending: false,
+            proc_force_reapply: false,
             proc_pending_presets: vec![],
             host_follow_watch: Default::default(),
             proc_device_watch: Default::default(),
