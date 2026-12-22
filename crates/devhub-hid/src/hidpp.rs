@@ -424,16 +424,33 @@ impl Session {
     /// divert を有効にして押下イベントをホスト側が受け取る必要がある
     /// (実機確認 2026-11-20、K860 の検索キー)。マウスのボタン同士の
     /// 割り当てはファーム側で置換されるため divert は不要。
+    ///
+    /// divert 以外に persist (bit2) / rawXY (bit4) も valid ビット付きで
+    /// 落とす。これら非対応の機種が valid ビットをエラーで拒否した場合は、
+    /// その試行で 1 回だけ従来の divert のみの形式へフォールバックする。
     pub fn set_control_task_and_divert(&self, cid: u16, tid: u16, divert: bool) -> HubResult<()> {
-        // 書き込み後に読み戻し、割り当て先と divert が意図どおりに
+        // 書き込み後に読み戻し、割り当て先とフラグが意図どおりに
         // なったか確かめる。一致しなければ書き直す (最大3回)。
         // 実機 (MX Ergo, 2026-11-30): キー割り当てを既定に戻しても
         // divert 解除がその場では効かず、アプリ再起動まで戻らなかった。
         for _ in 0..3 {
             let flags = self.current_flags(cid)?;
-            self.set_control_reporting(cid, divert_flags(flags, divert), tid)?;
+            let used_legacy =
+                match self.set_control_reporting(cid, divert_flags(flags, divert), tid) {
+                    Ok(()) => false,
+                    Err(HubError::Protocol(_)) => {
+                        self.set_control_reporting(cid, divert_flags_legacy(flags, divert), tid)?;
+                        true
+                    }
+                    Err(e) => return Err(e),
+                };
             let (got_flags, got_tid) = self.control_reporting(cid)?;
-            if got_tid == tid && (got_flags & 0x01 != 0) == divert {
+            let flags_ok = if used_legacy {
+                (got_flags & 0x01 != 0) == divert
+            } else {
+                (got_flags & 0x01 != 0) == divert && (got_flags & 0x14 == 0)
+            };
+            if got_tid == tid && flags_ok {
                 return Ok(());
             }
         }
@@ -916,12 +933,26 @@ fn persist_options_for(caps: u16, current: Option<&PersistAction>) -> Vec<Choice
     opts
 }
 
-/// fn3 のフラグバイトにおける divert の読み替え。bit0 が
-/// temporaryDiverted の値、bit1 が changeTemporaryDivert で、bit0 を
-/// 変更するときは bit1 を一緒に立てる (実機確認 2026-11-20: 立てると
-/// 読み戻しが 0x01 になり、押下が divertedButtonsEvent で届いた)。
-/// それ以外のビットは現在の値を保つ。
+/// fn3 のフラグバイトにおける divert / persist / rawXY の読み替え。
+/// 仕様 (0x1B04 setCidReporting):
+///   bit0 divert, bit1 dvalid, bit2 persist, bit3 pvalid,
+///   bit4 rawXY, bit5 rvalid。
+/// persist と rawXY は常に 0 に落としつつ valid ビットも立て、
+/// 上位 2 ビット (bit6-7) だけを現在値から保つ。
+/// - `divert=true`  -> `(current & 0xC0) | 0x2B`
+/// - `divert=false` -> `(current & 0xC0) | 0x2A`
 fn divert_flags(current: u8, divert: bool) -> u8 {
+    let base = current & 0xC0;
+    if divert {
+        base | 0x2B
+    } else {
+        base | 0x2A
+    }
+}
+
+/// 従来形式の fn3 フラグ読み替え (divert と dvalid のみ触る)。
+/// pvalid/rvalid を拒否する機種へのフォールバック用。
+fn divert_flags_legacy(current: u8, divert: bool) -> u8 {
     if divert {
         current | 0x03
     } else {
@@ -944,6 +975,77 @@ impl ReprogControl {
     /// bit5 が立っていた)。
     pub fn divertable(&self) -> bool {
         self.raw.first().is_some_and(|f| f & 0x20 != 0)
+    }
+
+    /// マウス系コントロールか。fn1 フラグ (raw[0]) の bit0 が根拠
+    /// (公開仕様のフラグ定義)。
+    pub fn is_mouse(&self) -> bool {
+        self.raw.first().is_some_and(|f| f & 0x01 != 0)
+    }
+}
+
+/// マウス判定: 種別が Mouse、またはいずれかのコントロールの mouse フラグ
+/// (fn1 raw[0] bit0) が立っている。
+fn is_mouse_device(kind: DeviceKind, controls: &[ReprogControl]) -> bool {
+    kind == DeviceKind::Mouse || controls.iter().any(ReprogControl::is_mouse)
+}
+
+/// マウスのコントロールに対して正規化書き込み (divert/persist/rawXY 解除) を
+/// 行うべきかと、書き込むタスク ID を返す純粋判定。
+/// - キー割り当て中 (`key_assigned == true`) はホスト転送を維持するため `None`。
+/// - 読み戻しが既定 (`tid == 0` または `tid == cid`) でも内部ラッチ解除のため
+///   `Some(cid)` を返す。
+/// - 別のカスタム割り当て (`tid != 0 && tid != cid`) は壊さないよう `Some(tid)`。
+fn mouse_normalize_target(cid: u16, _flags: u8, tid: u16, key_assigned: bool) -> Option<u16> {
+    if key_assigned {
+        None
+    } else if tid == 0 || tid == cid {
+        Some(cid)
+    } else {
+        Some(tid)
+    }
+}
+
+/// controls キャッシュが空のときだけ `reprog_controls()` を 1 回だけ試行し、
+/// 取得できたら共有キャッシュへ保存してスナップショットを返す。
+fn refetch_controls_if_empty(
+    session: &Session,
+    controls: &Mutex<Vec<ReprogControl>>,
+) -> Vec<ReprogControl> {
+    let snap = controls.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if !snap.is_empty() {
+        return snap;
+    }
+    if let Ok(fetched) = session.reprog_controls() {
+        if !fetched.is_empty() {
+            *controls.lock().unwrap_or_else(|p| p.into_inner()) = fetched.clone();
+        }
+        return fetched;
+    }
+    snap
+}
+
+/// マウス系コントロールを正規化書き戻しする (キー割り当て中はスキップ)。
+/// 実機 (MX Ergo): 読み戻しが flags=0x00 tid=0x0000 で既定に見えていても
+/// 戻るボタンが無反応になり、fn3 書き込み自体で復旧したため、既定に見えても書く。
+fn normalize_mouse_controls(
+    session: &Session,
+    controls: &[ReprogControl],
+    key_assign: &Mutex<HashMap<u16, i64>>,
+) {
+    let assigned = key_assign
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    for c in controls {
+        let Ok((flags, tid)) = session.control_reporting(c.cid) else {
+            continue;
+        };
+        if let Some(target_tid) =
+            mouse_normalize_target(c.cid, flags, tid, assigned.contains_key(&c.cid))
+        {
+            let _ = session.set_control_task_and_divert(c.cid, target_tid, false);
+        }
     }
 }
 
@@ -1034,9 +1136,9 @@ pub struct HidppCallbacks {
 
 pub struct HidppDriver {
     session: Arc<Session>,
-    info: Mutex<DeviceInfo>,
-    /// 0x1B04 のコントロール一覧 (open 時に 1 回だけ読む。無ければ空)。
-    controls: Vec<ReprogControl>,
+    info: Arc<Mutex<DeviceInfo>>,
+    /// 0x1B04 のコントロール一覧 (open 時に読む。無ければ空、起床/読み取り時に再取得)。
+    controls: Arc<Mutex<Vec<ReprogControl>>>,
     /// 0x1C00 の永続割り当てキャッシュ (非対応・取得失敗は None)。
     persist: Mutex<Option<PersistState>>,
     /// 0x4521 の対応キービットマスク (非対応・取得失敗は None)。
@@ -1051,7 +1153,7 @@ pub struct HidppDriver {
     /// 割り当てたキーはファーム側に残らない情報なのでドライバが保持し、
     /// read() でファームの報告 (割り当て先 = 自分自身 + divert) と
     /// 突き合わせて返す。
-    key_assign: Mutex<HashMap<u16, i64>>,
+    key_assign: Arc<Mutex<HashMap<u16, i64>>>,
     /// divert イベントの受信キュー (リスナースレッドが詰める)。
     events: Arc<Mutex<VecDeque<DivertEvent>>>,
     /// 起床通知の即時復元の共有状態 (保存済みポインタ速度など)。
@@ -1088,6 +1190,9 @@ fn pin_action(enabled: bool, target: bool, current: bool) -> Option<bool> {
 /// ドライバが触る)。
 struct WakeShared {
     session: Arc<Session>,
+    info: Arc<Mutex<DeviceInfo>>,
+    controls: Arc<Mutex<Vec<ReprogControl>>>,
+    key_assign: Arc<Mutex<HashMap<u16, i64>>>,
     /// 最後に読めた/適用したポインタ速度。スリープで既定に戻るため、
     /// 起床通知の直後に開き直し・全読み直しを待たず直接書き戻す。
     pointer_speed: Mutex<Option<f32>>,
@@ -1103,8 +1208,8 @@ impl WakeShared {
         *self.pointer_speed.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
     }
 
-    /// 起床通知 1 件分。保存済みの揮発性設定を直接書き戻してから
-    /// `on_woke` で知らせる (全読み直しは後段で非同期に)。
+    /// 起床通知 1 件分。保存済みの揮発性設定を直接書き戻し、マウスなら
+    /// コントロールを正規化してから `on_woke` で知らせる (全読み直しは後段で非同期に)。
     /// デバウンス内の再通知では何もしない。
     fn handle_wake(&self) {
         {
@@ -1129,6 +1234,11 @@ impl WakeShared {
             let _ = self
                 .session
                 .set_fn_swap(self.fn_pin.target.load(Ordering::Relaxed));
+        }
+        let controls = refetch_controls_if_empty(&self.session, &self.controls);
+        let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+        if is_mouse_device(kind, &controls) {
+            normalize_mouse_controls(&self.session, &controls, &self.key_assign);
         }
         if let Some(cb) = &self.on_woke {
             cb();
@@ -1339,8 +1449,14 @@ pub fn open(
         enabled: AtomicBool::new(false),
         target: AtomicBool::new(false),
     });
+    let info_shared = Arc::new(Mutex::new(info));
+    let controls_shared = Arc::new(Mutex::new(Vec::new()));
+    let key_assign_shared = Arc::new(Mutex::new(HashMap::new()));
     let wake = Arc::new(WakeShared {
         session: session.clone(),
+        info: info_shared.clone(),
+        controls: controls_shared.clone(),
+        key_assign: key_assign_shared.clone(),
         pointer_speed: Mutex::new(None),
         fn_pin: fn_pin.clone(),
         on_woke,
@@ -1348,14 +1464,14 @@ pub fn open(
     });
     let mut drv = HidppDriver {
         session,
-        info: Mutex::new(info),
-        controls: Vec::new(),
+        info: info_shared,
+        controls: controls_shared,
         persist: Mutex::new(None),
         disable_keys_supported: None,
         has_lock_keys: false,
         lock_keys: Arc::new(Mutex::new(None)),
         hosts: None,
-        key_assign: Mutex::new(HashMap::new()),
+        key_assign: key_assign_shared,
         events: Arc::new(Mutex::new(VecDeque::new())),
         wake,
         listener_stop: Arc::new(AtomicBool::new(false)),
@@ -1383,22 +1499,12 @@ pub fn open(
         // 落ちていれば入れ直す (アプリ再起動やデバイス再接続で割り当て
         // 表示だけが残る状態を防ぐ)。
         let kind = drv.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
-        if kind == DeviceKind::Mouse {
-            // マウスの divert はキー割り当て (割り当て先=自分自身+divert) の
-            // ときだけ要る。open 直後はキー割り当ての記憶 (key_assign) が
-            // 空なので、残っている divert は前セッションの孤児 — そのまま
-            // だと押下がホストへ転送されるのに受け手の表に無く、ボタンが
-            // 効かなくなる (戻るボタン等)。割り当て先は保ったまま divert
-            // だけ落としてファーム側の動作に戻す。キー割り当てが前回状態
-            // 復元/自動化で必要な場合は、読み込み後の差分適用で再設定される。
-            for c in &controls {
-                if let Ok((flags, tid)) = drv.session.control_reporting(c.cid) {
-                    if flags & 0x01 != 0 {
-                        let tid = if tid == 0 { c.cid } else { tid };
-                        let _ = drv.session.set_control_task_and_divert(c.cid, tid, false);
-                    }
-                }
-            }
+        if is_mouse_device(kind, &controls) {
+            // open 直後はキー割り当ての記憶 (key_assign) が空なので、全コントロールを
+            // 正規化書き戻しする (divert/persist/rawXY 解除 + 内部ラッチ掃除)。
+            // キー割り当てが前回状態復元/自動化で必要な場合は、読み込み後の差分適用で
+            // 再設定される。
+            normalize_mouse_controls(&drv.session, &controls, &drv.key_assign);
         }
         if kind == DeviceKind::Keyboard {
             for c in &controls {
@@ -1414,7 +1520,7 @@ pub fn open(
                 }
             }
         }
-        drv.controls = controls;
+        *drv.controls.lock().unwrap_or_else(|p| p.into_inner()) = controls;
     }
     // 0x1C00: 永続割り当ての初期読み (失敗しても open は落とさない)。
     if drv.session.has(F_PERSISTENT_REMAPPABLE) {
@@ -1696,15 +1802,22 @@ fn choice_for_task(cid: u16, tid: u16) -> i64 {
 }
 
 /// fn2 の報告 (フラグ, 割り当て先) → 表示する選択肢の値。
-/// 「無効」(-1) は、割り当て先が自分自身で divert が立っている状態
-/// (押下がホストへ転送され、ホストが何もしない = キーが効かない)。
-/// 無効にできるのはキーボードの divert 可能なキーだけなので、呼び出し側が
-/// `can_disable` でそれを伝える。
+/// 「無効」(-1) は、割り当て先が自分自身で divert (bit0) / persist (bit2) /
+/// rawXY (bit4) のいずれかが立っている状態 (押下がホストへ転送され、ホストが
+/// 何もしない = キーが効かない)。無効にできるのはキーボードの divert 可能な
+/// キーだけなので、呼び出し側が `can_disable` でそれを伝える。
 fn choice_for_reporting(cid: u16, flags: u8, tid: u16, can_disable: bool) -> i64 {
-    if can_disable && tid == cid && flags & 0x01 != 0 {
+    if can_disable && tid == cid && flags & 0x15 != 0 {
         -1
     } else {
         choice_for_task(cid, tid)
+    }
+}
+
+impl HidppDriver {
+    fn is_mouse(&self, controls: &[ReprogControl]) -> bool {
+        let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
+        is_mouse_device(kind, controls)
     }
 }
 
@@ -1796,7 +1909,9 @@ impl DeviceDriver for HidppDriver {
         // ボタン・キーの割り当て (0x1B04)。選択肢は自機のコントロール一覧 +
         // 「既定」。値 = 割り当て先の CID (0 = 既定)。キーボードの divert
         // 可能なキーには「無効」(-1) も出す (divert してホストが飲み込む)。
-        if !self.controls.is_empty() {
+        let controls = refetch_controls_if_empty(&self.session, &self.controls);
+        let is_mouse = is_mouse_device(kind, &controls);
+        if !controls.is_empty() {
             let sec = if kind == DeviceKind::Keyboard {
                 section::KEYBOARD
             } else {
@@ -1804,17 +1919,17 @@ impl DeviceDriver for HidppDriver {
             };
             let mut options = vec![ChoiceOpt::new(0, "既定")];
             options.extend(
-                self.controls
+                controls
                     .iter()
                     .map(|c| ChoiceOpt::new(c.cid as i64, control_label(c.cid))),
             );
-            for c in &self.controls {
+            for c in &controls {
                 let can_disable = kind == DeviceKind::Keyboard && c.divertable();
                 let mut opts = options.clone();
                 if can_disable {
                     opts.insert(1, ChoiceOpt::new(-1, "無効"));
                 }
-                if kind == DeviceKind::Mouse {
+                if is_mouse {
                     // マウスボタンにはキーボードのキーも割り当てられる
                     // (divert + ホスト実行。ファーム置換ではない)。
                     opts.extend(key_choices());
@@ -1831,7 +1946,7 @@ impl DeviceDriver for HidppDriver {
                             .into(),
                     );
                 }
-                if kind == DeviceKind::Mouse {
+                if is_mouse {
                     s.help = Some(
                         "「キー: …」の割り当ては、このアプリが起動している間だけ効きます"
                             .into(),
@@ -1916,23 +2031,42 @@ impl DeviceDriver for HidppDriver {
             }
         }
         let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
-        for c in &self.controls {
+        let controls = refetch_controls_if_empty(&self.session, &self.controls);
+        let is_mouse = self.is_mouse(&controls);
+        for c in &controls {
             if let Ok((flags, tid)) = self.session.control_reporting(c.cid) {
                 let can_disable = kind == DeviceKind::Keyboard && c.divertable();
                 let mut choice = choice_for_reporting(c.cid, flags, tid, can_disable);
-                if kind == DeviceKind::Mouse {
+                if is_mouse {
                     // キー割り当て中は、ファームの報告 (割り当て先 = 自分
                     // 自身 + divert) からはどのキーか分からないため、
                     // ドライバが覚えている選択肢を返す。報告と食い違う
                     // 記憶 (divert が落ちている等) は捨てる。
                     let diverted = flags & 0x01 != 0;
-                    let mut map = self.key_assign.lock().unwrap_or_else(|p| p.into_inner());
-                    if diverted && tid == c.cid {
-                        if let Some(&kc) = map.get(&c.cid) {
-                            choice = kc;
+                    let key_assigned = {
+                        let mut map = self.key_assign.lock().unwrap_or_else(|p| p.into_inner());
+                        if diverted && tid == c.cid {
+                            if let Some(&kc) = map.get(&c.cid) {
+                                choice = kc;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            map.remove(&c.cid);
+                            false
                         }
-                    } else {
-                        map.remove(&c.cid);
+                    };
+                    // 記憶に無いのに divert/persist/rawXY が立っていれば自己修復する
+                    // (クリア済みなら書き込まず、ポーリングの書き込み連打を避ける)。
+                    if flags & 0x15 != 0 {
+                        if let Some(target_tid) =
+                            mouse_normalize_target(c.cid, flags, tid, key_assigned)
+                        {
+                            let _ = self
+                                .session
+                                .set_control_task_and_divert(c.cid, target_tid, false);
+                        }
                     }
                 }
                 settings.insert(
@@ -2089,6 +2223,8 @@ impl DeviceDriver for HidppDriver {
                     let kind = self.info.lock().unwrap_or_else(|p| p.into_inner()).kind;
                     let divertable = self
                         .controls
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
                         .iter()
                         .find(|c| c.cid == cid)
                         .is_some_and(|c| c.divertable());
@@ -2386,13 +2522,18 @@ mod tests {
 
     #[test]
     fn reporting_choice_maps_disabled_state() {
-        // 自分自身への割り当て + divert 中 = 「無効」(-1)。
+        // 自分自身への割り当て + divert/persist/rawXY 中 = 「無効」(-1)。
         assert_eq!(choice_for_reporting(0x00D4, 0x01, 0x00D4, true), -1);
-        // divert が無ければ同じ割り当てでも「既定」。
+        assert_eq!(choice_for_reporting(0x00D4, 0x04, 0x00D4, true), -1);
+        assert_eq!(choice_for_reporting(0x00D4, 0x10, 0x00D4, true), -1);
+        assert_eq!(choice_for_reporting(0x00D4, 0x15, 0x00D4, true), -1);
+        // すべて落ちていれば同じ割り当てでも「既定」。
         assert_eq!(choice_for_reporting(0x00D4, 0x00, 0x00D4, true), 0);
-        // 無効にできない側 (マウス等) は divert があっても「既定」。
+        // 無効にできない側 (マウス等) は divert/persist/rawXY があっても「既定」。
         assert_eq!(choice_for_reporting(0x0053, 0x01, 0x0053, false), 0);
-        // カスタム割り当ては divert の有無によらずその値。
+        assert_eq!(choice_for_reporting(0x0053, 0x04, 0x0053, false), 0);
+        assert_eq!(choice_for_reporting(0x0053, 0x10, 0x0053, false), 0);
+        // カスタム割り当てはフラグの有無によらずその値。
         assert_eq!(choice_for_reporting(0x00D4, 0x01, 0x00E5, true), 0x00E5);
         assert_eq!(choice_for_reporting(0x00D4, 0x00, 0x0000, true), 0);
     }
@@ -2412,14 +2553,47 @@ mod tests {
 
     #[test]
     fn divert_flags_math() {
-        // 有効化: 値 (bit0) と変更ビット (bit1) を両方立てる。
-        assert_eq!(divert_flags(0x00, true), 0x03);
-        // 解除: 値を落として変更ビットだけ立てる。
-        assert_eq!(divert_flags(0x01, false), 0x02);
-        assert_eq!(divert_flags(0x00, false), 0x02);
-        // 無関係のビットは保つ。
-        assert_eq!(divert_flags(0x20, true), 0x23);
-        assert_eq!(divert_flags(0x21, false), 0x22);
+        // 有効化: divert(1), persist(0), rawXY(0) + 各 valid (0x2B)。
+        assert_eq!(divert_flags(0x00, true), 0x2B);
+        assert_eq!(divert_flags(0x14, true), 0x2B);
+        // 解除: divert(0), persist(0), rawXY(0) + 各 valid (0x2A)。
+        assert_eq!(divert_flags(0x01, false), 0x2A);
+        assert_eq!(divert_flags(0x00, false), 0x2A);
+        assert_eq!(divert_flags(0x15, false), 0x2A);
+        // 上位 2 ビット (bit6-7) のみ保つ。bit5 は rvalid として常に立つ。
+        assert_eq!(divert_flags(0xC0, true), 0xEB);
+        assert_eq!(divert_flags(0xD5, false), 0xEA);
+        assert_eq!(divert_flags(0x40, true), 0x6B);
+        assert_eq!(divert_flags(0x81, false), 0xAA);
+        // 従来形式 (フォールバック用)。
+        assert_eq!(divert_flags_legacy(0x20, true), 0x23);
+        assert_eq!(divert_flags_legacy(0x21, false), 0x22);
+    }
+
+    #[test]
+    fn mouse_flag_and_normalize_target_helper() {
+        // K860 の検索キー (0x7A): bit0=0 → マウスではない。
+        let kb = ReprogControl { cid: 0x00D4, tid: 0x00B1, raw: vec![0x7A, 0x06] };
+        assert!(!kb.is_mouse());
+        // MX Ergo の左ボタン (0x11): bit0=1 → マウス。
+        let ms = ReprogControl { cid: 0x0050, tid: 0x0038, raw: vec![0x11, 0x00] };
+        assert!(ms.is_mouse());
+        // raw が空でもパニックせず false。
+        let empty = ReprogControl { cid: 0x0050, tid: 0x0038, raw: vec![] };
+        assert!(!empty.is_mouse());
+
+        assert!(is_mouse_device(DeviceKind::Mouse, &[kb.clone()]));
+        assert!(is_mouse_device(DeviceKind::Other, &[ms.clone()]));
+        assert!(!is_mouse_device(DeviceKind::Keyboard, &[kb]));
+
+        // 正規化判定: キー割り当て中は None。
+        assert_eq!(mouse_normalize_target(0x0053, 0x01, 0x0053, true), None);
+        // 既定 (tid=0 / tid=cid) でもラッチ解除のため cid を返す。
+        assert_eq!(mouse_normalize_target(0x0053, 0x00, 0x0000, false), Some(0x0053));
+        assert_eq!(mouse_normalize_target(0x0053, 0x00, 0x0053, false), Some(0x0053));
+        assert_eq!(mouse_normalize_target(0x0053, 0x15, 0x0053, false), Some(0x0053));
+        // カスタム割り当ては tid を保持する。
+        assert_eq!(mouse_normalize_target(0x0053, 0x05, 0x0056, false), Some(0x0056));
     }
 
     #[test]
@@ -2437,8 +2611,8 @@ mod tests {
         let (s, ch) = mock_session_reprog(1);
         // mock_sent にはセッション構築時の要求も入るため、開始位置を基準にする。
         let base = ch.mock_sent().len();
-        // 有効化: fn2 (フラグ 0x00) → fn3 はフラグ 0x03 で書く →
-        // 読み戻し (フラグ 0x01・割り当て先一致) で確認。
+        // 有効化: fn2 (フラグ 0x00) → fn3 はフラグ 0x2B で書く →
+        // 読み戻し (フラグ 0x01・persist/rawXY 0・割り当て先一致) で確認。
         ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x00, 0x00, 0x0A]));
         ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
         ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x01, 0x00, 0xE5]));
@@ -2446,19 +2620,58 @@ mod tests {
         let sent = ch.mock_sent();
         assert_eq!(
             &sent[base + 1][..9],
-            &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0xD4, 0x03, 0x00, 0xE5]
+            &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0xD4, 0x2B, 0x00, 0xE5]
         );
-        // 解除: fn2 (フラグ 0x01) → fn3 はフラグ 0x02 で書く →
+        // 解除: fn2 (フラグ 0x15) → fn3 はフラグ 0x2A で書く →
         // 読み戻し (フラグ 0x00・割り当て先一致) で確認。
-        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x01, 0x00, 0xE5]));
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x15, 0x00, 0xE5]));
         ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
         ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0xD4, 0x00, 0x00, 0xD4]));
         s.set_control_task_and_divert(0x00D4, 0x00D4, false).unwrap();
         let sent = ch.mock_sent();
         assert_eq!(
             &sent[base + 4][..9],
-            &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0xD4, 0x02, 0x00, 0xD4]
+            &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0xD4, 0x2A, 0x00, 0xD4]
         );
+    }
+
+    #[test]
+    fn set_control_task_and_divert_falls_back_to_legacy_on_error() {
+        let (s, ch) = mock_session_reprog(1);
+        let base = ch.mock_sent().len();
+        // fn2 (フラグ 0x05) → 0x2A の fn3 がエラー → 従来形式 0x06 で再送 →
+        // 読み戻しは bit0 と tid のみ確認 (persist=0x04 が残っていても成功)。
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x05, 0x00, 0x53]));
+        ch.mock_reply(&[0x11, 1, 0xFF, 5, 0x30 | SW_ID, 2]);
+        ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x04, 0x00, 0x53]));
+        s.set_control_task_and_divert(0x0053, 0x0053, false).unwrap();
+        let sent = ch.mock_sent();
+        assert_eq!(
+            &sent[base + 1][..9],
+            &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0x53, 0x2A, 0x00, 0x53]
+        );
+        assert_eq!(
+            &sent[base + 2][..9],
+            &[0x11, 1, 5, 0x30 | SW_ID, 0x00, 0x53, 0x06, 0x00, 0x53]
+        );
+    }
+
+    #[test]
+    fn set_control_task_and_divert_checks_persist_and_rawxy_bits() {
+        let (s, ch) = mock_session_reprog(1);
+        // 1回目: bit0 は 0 でも persist(bit2) が残っていれば不一致でやり直す。
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x04, 0x00, 0x53]));
+        ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x04, 0x00, 0x53]));
+        // 2回目: 0x14 (persist|rawXY) が両方落ちて成功。
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x14, 0x00, 0x53]));
+        ch.mock_reply(&frame(1, 5, 0x30 | SW_ID, &[]));
+        ch.mock_reply(&frame(1, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x00, 0x00, 0x53]));
+        s.set_control_task_and_divert(0x0053, 0x0053, false).unwrap();
+        let sent = ch.mock_sent();
+        let writes = sent.iter().filter(|f| f[3] == (0x30 | SW_ID)).count();
+        assert_eq!(writes, 2);
     }
 
     #[test]
@@ -2558,8 +2771,23 @@ mod tests {
         ]));
         let woke_count = Arc::new(Mutex::new(0usize));
         let counter = woke_count.clone();
+        let test_info = DeviceInfo {
+            id: DeviceId("test".into()),
+            name: "MX Ergo".into(),
+            vendor: "Logitech".into(),
+            model: "mx-ergo".into(),
+            kind: DeviceKind::Mouse,
+            transport: Transport::Wireless,
+            battery: None,
+            firmware: None,
+            asleep: false,
+            supported: true,
+        };
         let wake = WakeShared {
             session: Arc::new(s),
+            info: Arc::new(Mutex::new(test_info)),
+            controls: Arc::new(Mutex::new(Vec::new())),
+            key_assign: Arc::new(Mutex::new(HashMap::new())),
             pointer_speed: Mutex::new(Some(1.5)),
             fn_pin: Arc::new(FnPin {
                 enabled: AtomicBool::new(true),
@@ -2599,8 +2827,23 @@ mod tests {
         let (s, ch) = mock_session(4);
         let woke_count = Arc::new(Mutex::new(0usize));
         let counter = woke_count.clone();
+        let test_info = DeviceInfo {
+            id: DeviceId("test".into()),
+            name: "MX Ergo".into(),
+            vendor: "Logitech".into(),
+            model: "mx-ergo".into(),
+            kind: DeviceKind::Mouse,
+            transport: Transport::Wireless,
+            battery: None,
+            firmware: None,
+            asleep: false,
+            supported: true,
+        };
         let wake = WakeShared {
             session: Arc::new(s),
+            info: Arc::new(Mutex::new(test_info)),
+            controls: Arc::new(Mutex::new(Vec::new())),
+            key_assign: Arc::new(Mutex::new(HashMap::new())),
             pointer_speed: Mutex::new(None),
             fn_pin: Arc::new(FnPin {
                 enabled: AtomicBool::new(false),
@@ -2616,6 +2859,135 @@ mod tests {
         // 保存値が無ければ書き込みはせず、後段リロードの通知だけ出す。
         assert_eq!(ch.mock_sent().len(), base);
         assert_eq!(*woke_count.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn wake_normalizes_mouse_controls_and_skips_key_assigned() {
+        let (s, ch) = mock_session_reprog(4);
+        let test_info = DeviceInfo {
+            id: DeviceId("test".into()),
+            name: "MX Ergo".into(),
+            vendor: "Logitech".into(),
+            model: "mx-ergo".into(),
+            kind: DeviceKind::Mouse,
+            transport: Transport::Wireless,
+            battery: None,
+            firmware: None,
+            asleep: false,
+            supported: true,
+        };
+        let controls = vec![
+            // 0x0052: キー割り当て中 → スキップ。
+            ReprogControl { cid: 0x0052, tid: 0x003A, raw: vec![0x71] },
+            // 0x0053: flags=0x00 tid=0x0000 (既定) → own cid (0x0053) + 0x2A を書く。
+            ReprogControl { cid: 0x0053, tid: 0x003C, raw: vec![0x71] },
+            // 0x0056: カスタム割り当て tid=0x0052 → tid を保って 0x2A を書く。
+            ReprogControl { cid: 0x0056, tid: 0x003D, raw: vec![0x71] },
+        ];
+        let mut ka = HashMap::new();
+        ka.insert(0x0052, key_task_choice(0x51));
+        let woke_count = Arc::new(Mutex::new(0usize));
+        let counter = woke_count.clone();
+        let wake = WakeShared {
+            session: Arc::new(s),
+            info: Arc::new(Mutex::new(test_info)),
+            controls: Arc::new(Mutex::new(controls)),
+            key_assign: Arc::new(Mutex::new(ka)),
+            pointer_speed: Mutex::new(None),
+            fn_pin: Arc::new(FnPin {
+                enabled: AtomicBool::new(false),
+                target: AtomicBool::new(false),
+            }),
+            on_woke: Some(Arc::new(move || {
+                *counter.lock().unwrap() += 1;
+            })),
+            last_wake: Mutex::new(None),
+        };
+        let base = ch.mock_sent().len();
+        // 0x0052: fn2 読みのみ (スキップ)。
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x52, 0x01, 0x00, 0x52]));
+        // 0x0053: fn2 読み (0x00, 0x0000) → current_flags → fn3(0x2A, 0x0053) → readback。
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x00, 0x00, 0x00]));
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x00, 0x00, 0x00]));
+        ch.mock_reply(&frame(4, 5, 0x30 | SW_ID, &[]));
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x00, 0x00, 0x53]));
+        // 0x0056: fn2 読み (0x05, 0x0052) → current_flags → fn3(0x2A, 0x0052) → readback。
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x56, 0x05, 0x00, 0x52]));
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x56, 0x05, 0x00, 0x52]));
+        ch.mock_reply(&frame(4, 5, 0x30 | SW_ID, &[]));
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x56, 0x00, 0x00, 0x52]));
+
+        wake.handle_wake();
+        let sent = ch.mock_sent();
+        let writes: Vec<&Vec<u8>> = sent[base..]
+            .iter()
+            .filter(|f| f[2] == 5 && f[3] == (0x30 | SW_ID))
+            .collect();
+        assert_eq!(writes.len(), 2);
+        // 0x0053 は own cid + 0x2A。
+        assert_eq!(
+            &writes[0][..9],
+            &[0x11, 4, 5, 0x30 | SW_ID, 0x00, 0x53, 0x2A, 0x00, 0x53]
+        );
+        // 0x0056 はカスタム tid (0x0052) を保持 + 0x2A。
+        assert_eq!(
+            &writes[1][..9],
+            &[0x11, 4, 5, 0x30 | SW_ID, 0x00, 0x56, 0x2A, 0x00, 0x52]
+        );
+        assert_eq!(*woke_count.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn wake_refetches_empty_controls_before_normalizing() {
+        let (s, ch) = mock_session_reprog(4);
+        let test_info = DeviceInfo {
+            id: DeviceId("test".into()),
+            name: "Trackball".into(),
+            vendor: "Logitech".into(),
+            model: "trackball".into(),
+            kind: DeviceKind::Other, // mouse flag で判定されること
+            transport: Transport::Wireless,
+            battery: None,
+            firmware: None,
+            asleep: false,
+            supported: true,
+        };
+        let controls_cache = Arc::new(Mutex::new(Vec::new()));
+        let wake = WakeShared {
+            session: Arc::new(s),
+            info: Arc::new(Mutex::new(test_info)),
+            controls: controls_cache.clone(),
+            key_assign: Arc::new(Mutex::new(HashMap::new())),
+            pointer_speed: Mutex::new(None),
+            fn_pin: Arc::new(FnPin {
+                enabled: AtomicBool::new(false),
+                target: AtomicBool::new(false),
+            }),
+            on_woke: None,
+            last_wake: Mutex::new(None),
+        };
+        let base = ch.mock_sent().len();
+        // reprog_controls(): count=1, item0=0x0053 (raw[0]=0x11 mouse flag)
+        ch.mock_reply(&frame(4, 5, SW_ID, &[1]));
+        ch.mock_reply(&frame(4, 5, 0x10 | SW_ID, &[0x00, 0x53, 0x00, 0x3C, 0x11]));
+        // normalize_mouse_controls(): fn2 → current_flags → fn3(0x2A, 0x0053) → readback
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x00, 0x00, 0x00]));
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x00, 0x00, 0x00]));
+        ch.mock_reply(&frame(4, 5, 0x30 | SW_ID, &[]));
+        ch.mock_reply(&frame(4, 5, 0x20 | SW_ID, &[0x00, 0x53, 0x00, 0x00, 0x53]));
+
+        wake.handle_wake();
+        assert_eq!(controls_cache.lock().unwrap().len(), 1);
+        let sent = ch.mock_sent();
+        let writes: Vec<&Vec<u8>> = sent[base..]
+            .iter()
+            .filter(|f| f[2] == 5 && f[3] == (0x30 | SW_ID))
+            .collect();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            &writes[0][..9],
+            &[0x11, 4, 5, 0x30 | SW_ID, 0x00, 0x53, 0x2A, 0x00, 0x53]
+        );
     }
 
     // ---------------------------------------------------------- Feature 1 テスト

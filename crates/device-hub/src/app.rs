@@ -386,6 +386,8 @@ pub struct Shell {
     pub proc_pending_presets: Vec<crate::prefs::PresetRef>,
     /// Easy-Switch 連動の消失推測の監視状態 (procmon)。
     pub host_follow_watch: crate::procmon::HostFollowWatch,
+    /// 自動化の再適用判定用デバイス監視状態 (procmon)。
+    pub proc_device_watch: crate::procmon::ProcDeviceWatch,
     /// 直前 tick の前面 exe (Some = 解決成功)。遷移は 2 tick 連続で同じときだけ評価。
     pub proc_fg: Option<String>,
     /// セッションが書き込み可能になるまで保留した変更列 (デバイス id → 残りの Change)。
@@ -767,6 +769,7 @@ impl Shell {
             proc_applied: vec![],
             proc_pending_presets: vec![],
             host_follow_watch: Default::default(),
+            proc_device_watch: Default::default(),
             proc_fg: None,
             proc_pending: vec![],
             proc_retry: Default::default(),

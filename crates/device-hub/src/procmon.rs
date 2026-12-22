@@ -237,6 +237,39 @@ fn desired_actions(
     out
 }
 
+/// 自動化の再適用判定用デバイス状態スナップショット。
+#[derive(Default)]
+pub struct ProcDeviceWatch {
+    /// 前回 tick 時点の各デバイスの asleep 状態 (id → asleep)。
+    /// `host_follow_watch` とは分離して管理し、互いに遷移を取りこぼさない。
+    prev_asleep: std::collections::HashMap<String, bool>,
+}
+
+/// デバイス一覧の変化から、自動化の適用済み状態 (`proc_applied`) を
+/// クリアして再適用すべきかを判定し、`prev_asleep` を更新する。
+///
+/// 再適用する条件:
+/// - 以前見ていなかった起きているデバイス id が現れた (再接続・ホスト切替復帰等)。
+/// - 既存デバイスが `asleep: true -> false` に遷移した (休眠→覚醒)。
+/// 消えたデバイス id はマップから外す (再出現時に新規として検知するため)。
+pub fn should_reapply_automation(
+    prev_asleep: &mut std::collections::HashMap<String, bool>,
+    devices: &[(String, bool)],
+) -> bool {
+    let mut reapply = false;
+    let mut next = std::collections::HashMap::with_capacity(devices.len());
+    for (id, asleep) in devices {
+        match prev_asleep.get(id) {
+            None if !*asleep => reapply = true,
+            Some(true) if !*asleep => reapply = true,
+            _ => {}
+        }
+        next.insert(id.clone(), *asleep);
+    }
+    *prev_asleep = next;
+    reapply
+}
+
 /// Easy-Switch 連動の消失推測の監視状態。
 ///
 /// MX Ergo のような機種は Easy-Switch ボタンが 0x1B04 のコントロールに無く、
@@ -587,6 +620,14 @@ impl Shell {
     pub fn proc_tick(&mut self, cx: &mut Context<Self>) {
         self.host_follow_tick(cx);
         self.proc_drain(cx);
+        let snap: Vec<(String, bool)> = self
+            .hub
+            .devices
+            .iter()
+            .map(|d| (d.id.0.clone(), d.asleep))
+            .collect();
+        let device_reapply =
+            should_reapply_automation(&mut self.proc_device_watch.prev_asleep, &snap);
         if self.prefs.app_rules.is_empty() {
             // ルール全削除 = 管理下から外れた。適用中だった分はデフォルトへ
             // 一度だけ戻して終わる (デフォルト単独では以後適用しない)。
@@ -605,6 +646,11 @@ impl Shell {
             }
             self.proc_fg = None;
             return;
+        }
+        if device_reapply {
+            // 休眠→覚醒・再接続・ホスト切替復帰では設定が戻っている可能性がある
+            // ため、現在の前面ルールを再適用させる。
+            self.proc_applied.clear();
         }
         let fg = foreground_app().filter(|s| !s.is_empty());
         if fg != self.proc_fg {
@@ -852,5 +898,35 @@ mod tests {
             desired_actions(&[r], &[prof("desk")], "anything.exe"),
             vec![prof("desk")]
         );
+    }
+
+    #[test]
+    fn automation_reapply_on_wake_and_reconnect() {
+        let mut prev = std::collections::HashMap::new();
+        // 初回: 起きているマウスが出現 → true。
+        assert!(should_reapply_automation(&mut prev, &[("m1".into(), false)]));
+        // 変化なし → false。
+        assert!(!should_reapply_automation(&mut prev, &[("m1".into(), false)]));
+        // スリープ入り → false。
+        assert!(!should_reapply_automation(&mut prev, &[("m1".into(), true)]));
+        // 休眠→覚醒 → true。
+        assert!(should_reapply_automation(&mut prev, &[("m1".into(), false)]));
+        // スリープ中のまま新規出現 → まだ書けないので false、記録は保持。
+        assert!(!should_reapply_automation(
+            &mut prev,
+            &[("m1".into(), false), ("k1".into(), true)]
+        ));
+        // その新規デバイスが起床 → true。
+        assert!(should_reapply_automation(
+            &mut prev,
+            &[("m1".into(), false), ("k1".into(), false)]
+        ));
+        // 切断 (m1 消失) → false、マップから外れる。
+        assert!(!should_reapply_automation(&mut prev, &[("k1".into(), false)]));
+        // 再接続 (m1 再出現) → true。
+        assert!(should_reapply_automation(
+            &mut prev,
+            &[("k1".into(), false), ("m1".into(), false)]
+        ));
     }
 }
